@@ -6,6 +6,7 @@ import { assetClips, draftReviewSchema, manifestSchema, missingAsset, sha } from
 export const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex')
 
 export function canonical(value: unknown): string {
+  if (typeof value === 'number' && !Number.isFinite(value)) throw Error('Canonical JSON requires finite numbers.')
   if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
   if (value && typeof value === 'object') {
     return '{' + Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
@@ -58,7 +59,7 @@ export function verifyPackage(input: unknown, trusted: Set<string>) {
   if (Object.keys(pkg.blobs).length !== paths.size) throw Error('Unexpected asset bytes.')
   for (const object of m.scene.objects) {
     if (missingAsset(object)) throw Error('Required asset missing.')
-    const asset = object.asset
+    const asset = 'asset' in object ? object.asset : undefined
     if (!asset) continue
     const entries = records.get(asset.hash) ?? []
     const key = 'source' in asset ? asset.source : undefined

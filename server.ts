@@ -1,16 +1,19 @@
-import Fastify from 'fastify'
+import Fastify, { type FastifyRequest } from 'fastify'
 import serveStatic from '@fastify/static'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, existsSync, realpathSync } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync, rmSync, existsSync, realpathSync } from 'node:fs'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
-import { assetClips, draftReviewSchema, defaultRoom, missingAsset, manifestSchema, noteSchema, sha, type SceneObject } from './src/model.ts'
-import { canonical, hash, sourceIdentity, sourceKey, sourceSchema } from './src/handoff.ts'
-import { acceptedModel, readAcceptedModel } from './src/mesh.ts'
+import { assetClips, draftReviewSchema, defaultRoom, missingAsset, manifestSchema, noteSchema, sha, type AssetBinding } from './src/model.ts'
+import { canonical, hash, sourceKey, sourceSchema } from './src/handoff.ts'
+import { dependencies, waiverSchema, type ChecklistReview } from './src/checklist.ts'
+import { readLoomMode } from './src/loom-mode.ts'
+import { checkBehaviors } from './src/checklist-checks.ts'
 import { verifyGlbNode } from './src/glb-node.ts'
-import { buildAssetSpec, contentDigest } from './src/spec.ts'
+import { foundryPrompt } from './src/prompts.ts'
+import { buildChecklistSpec, sha256 } from './src/spec.ts'
 import { execFileSync } from 'node:child_process'
 
 const root = process.env.SCENE_REHEARSAL_DATA_DIR ?? join(homedir(), 'Library/Application Support/Scene Rehearsal')
@@ -73,6 +76,10 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS head (id INTEGER PRIMARY KEY CHECK(id=1), digest TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, digest TEXT NOT NULL, rev INTEGER NOT NULL, updated TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS plan_heads (plan TEXT PRIMARY KEY, digest TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS checklist_reviews (
+    draft TEXT PRIMARY KEY, selected TEXT NOT NULL DEFAULT '[]', version INTEGER NOT NULL DEFAULT 0,
+    finalized_revision INTEGER NOT NULL DEFAULT 0, approved_at TEXT, waivers TEXT NOT NULL DEFAULT '[]'
+  );
   CREATE TABLE IF NOT EXISTS draft_reviews (revision TEXT PRIMARY KEY, checked TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, revision TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, revision TEXT NOT NULL, data TEXT NOT NULL);
@@ -105,10 +112,18 @@ function saveRevision(parent: string | null, scene: z.infer<typeof manifestSchem
 const tokenPath = join(root, 'author.token')
 if (!existsSync(tokenPath)) writeFileSync(tokenPath, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' })
 const authorToken = readFileSync(tokenPath, 'utf8')
-const reviewToken = randomBytes(32).toString('hex')
+const ownerSecret = randomBytes(32).toString('hex')
+const ownerCookie = () => 'scene_rehearsal_owner_' + port
 const app = Fastify({ bodyLimit: 1_000_000 })
 function requireRole(pass: boolean) {
   if (!pass) throw Object.assign(Error('This action requires the appropriate local role.'), { statusCode: 403 })
+}
+function requireOwner(req: FastifyRequest) {
+  const name = ownerCookie()
+  const cookie = req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith(name + '='))
+  const secret = cookie?.slice(name.length + 1) ?? ''
+  requireRole(!req.headers.authorization && req.headers.origin === origin && /^[a-f0-9]{64}$/.test(secret) &&
+    timingSafeEqual(Buffer.from(secret), Buffer.from(ownerSecret)))
 }
 const bad = (message: string, statusCode = 400) => Object.assign(Error(message), { statusCode })
 function revision(id: string) {
@@ -118,7 +133,7 @@ function revision(id: string) {
 }
 const params = z.object({ digest: sha })
 const getRevision = (input: unknown) => revision(params.parse(input).digest)
-function resolveSource(asset: NonNullable<SceneObject['asset']>) {
+function resolveSource(asset: AssetBinding) {
   const legacy = db.prepare('SELECT source FROM assets WHERE hash=?').get(asset.hash)
   const key = 'source' in asset ? asset.source : undefined
   const row = key ? db.prepare('SELECT source FROM asset_sources WHERE key=?').get(key) : legacy
@@ -134,7 +149,7 @@ function mappings(rev: ReturnType<typeof revision>, required: boolean) {
   const result = new Map<string, { source: z.infer<typeof sourceSchema>; file: Buffer; legacy: boolean }>()
   for (const object of rev.scene.objects) {
     if (required && missingAsset(object)) throw bad('Complete the required asset and clip mappings for ' + object.label + '.')
-    if (!object.asset) continue
+    if (!('asset' in object) || !object.asset) continue
     const source = resolveSource(object.asset)
     if (!source) throw bad('Mapped asset not found.')
     if (rev.scene.version !== 1 && !source.ownerChecked) throw bad('Confirm the Mesh Foundry source record for ' + object.label + '.')
@@ -162,27 +177,49 @@ app.setErrorHandler((error, _req, reply) => {
   const status = err.statusCode ?? 400
   reply.code(status).send({ error: err instanceof z.ZodError ? err.issues.map(i => i.message).join(' ') : err.message })
 })
-app.get('/api/session', async (_req, reply) => {
-  return reply.header('Cache-Control', 'no-store').send({ token: reviewToken })
+app.get('/api/session', async (req, reply) => {
+  requireRole(!req.headers.authorization && req.headers['sec-fetch-site'] === 'same-origin' &&
+    req.headers['sec-fetch-mode'] !== 'navigate')
+  return reply.header('Cache-Control', 'no-store')
+    .header('Set-Cookie', ownerCookie() + '=' + ownerSecret + '; HttpOnly; SameSite=Strict; Path=/api')
+    .send({ owner: true })
 })
 const startedAt = new Date().toISOString()
 app.get('/api/status', async () => ({ port, pid: process.pid, dataDir: root, revision: codeRevision, version: packageVersion, startedAt }))
-app.get('/api/spec', async req => {
-  const query = z.object({ scene: z.string().min(1).max(200), unapproved: z.enum(['1']).optional(), expect: sha.optional() }).parse(req.query)
-  const row = sha.safeParse(query.scene).success
-    ? db.prepare('SELECT digest, rev FROM drafts WHERE digest=?').get(query.scene)
-    : db.prepare('SELECT digest, rev FROM drafts WHERE key=?').get(query.scene)
-  if (!row) throw bad('Draft not found. Use the draft ID or storyboardId/sceneId.', 404)
-  const rev = revision(String(row.digest))
-  if (rev.scene.version !== 3) throw bad('Only placeholder drafts have an asset spec.', 409)
-  const approval = db.prepare("SELECT at FROM approvals WHERE revision=? AND kind='final'").get(rev.digest)
-  if (!approval && !query.unapproved) throw bad('Accept this draft in Scene Rehearsal before building assets from it, or pass unapproved for a preview.', 409)
-  const spec = buildAssetSpec({
-    draftId: rev.digest, draftRev: Number(row.rev), scene: rev.scene,
-    approvedAt: approval ? String(approval.at) : null,
-    reviewChecked: (db.prepare('SELECT checked FROM draft_reviews WHERE revision=?').get(rev.digest)?.checked as string | undefined) ?? null,
-  })
-  return query.expect ? { ...spec, check: { expected: query.expect, current: contentDigest(rev.scene), stale: query.expect !== contentDigest(rev.scene) } } : spec
+function finalizedChecklist(draftId: string) {
+  const row = db.prepare('SELECT rev FROM drafts WHERE digest=?').get(draftId)
+  if (!row) throw bad('Draft not found. Use the draft ID.', 404)
+  const { digest, scene } = revision(draftId)
+  if (scene.version !== 3 || !scene.checklist) throw bad('Only checklist drafts can be exported as a scene spec.', 404)
+  const review = checklistReview(digest)
+  if (!review.approvedAt) return null
+  return buildChecklistSpec({ draftId: digest, sceneRevision: Number(row.rev), scene,
+    review: { ...review, approvedAt: review.approvedAt } })
+}
+
+app.get('/api/spec', async (req, reply) => {
+  const query = z.strictObject({ scene: sha, expect: sha256.optional() }).parse(req.query)
+  reply.header('Cache-Control', 'no-store')
+  const spec = finalizedChecklist(query.scene)
+  if (!spec) {
+    return reply.code(409).send({ code: 'CHECKLIST_UNAPPROVED', error: 'Finalize the selected checklist in Scene Rehearsal before exporting.' })
+  }
+  const current = spec.source.contentDigest
+  if (query.expect && query.expect !== current) {
+    return reply.code(409).send({ check: { expected: query.expect, current, stale: true } })
+  }
+  return spec
+})
+
+app.get('/api/revision/:digest/handoff-prompt', async (req, reply) => {
+  const { digest } = params.parse(req.params)
+  const { checklistRevision } = z.strictObject({ checklistRevision: z.coerce.number().int().positive() }).parse(req.query)
+  reply.header('Cache-Control', 'no-store')
+  const spec = finalizedChecklist(digest)
+  if (!spec || spec.source.checklistRevision !== checklistRevision) {
+    throw bad('The finalized checklist changed. Reload it before copying a Foundry handoff.', 409)
+  }
+  return { prompt: foundryPrompt(origin, spec) }
 })
 app.get('/api/library', async () => ({
   head: head(),
@@ -197,12 +234,15 @@ app.get('/api/revision/:digest', async req => {
     COALESCE((SELECT resolved FROM note_decisions WHERE note=n.id ORDER BY id DESC LIMIT 1),0) AS resolved
     FROM notes n ORDER BY n.id`).all()
   const sources = rev.scene.objects.flatMap(object => {
-    if (!object.asset) return []
+    if (!('asset' in object) || !object.asset) return []
     const source = resolveSource(object.asset)
     return source ? [{ ...source, object: object.id }] : []
   })
   const draft = db.prepare('SELECT rev, updated FROM drafts WHERE digest=?').get(rev.digest)
-  return { ...rev, ...(draft ? { draftRev: draft.rev, updatedAt: draft.updated } : {}), sources, notes: notes.filter(n => n.revision === rev.digest || rev.links.includes(Number(n.id)))
+  return { ...rev, ...(rev.scene.version === 3 && rev.scene.checklist ? {
+    checklistReview: checklistReview(rev.digest),
+    checklistChecks: checkBehaviors(rev.scene.checklist.items, rev.scene.checklist.characterSpec, rev.scene.objects),
+  } : {}), ...(draft ? { draftRev: draft.rev, updatedAt: draft.updated } : {}), sources, notes: notes.filter(n => n.revision === rev.digest || rev.links.includes(Number(n.id)))
     .map(n => ({ id: n.id, revision: n.revision, resolved: Boolean(n.resolved), ...JSON.parse(String(n.data)) })),
     draftReview: db.prepare('SELECT checked FROM draft_reviews WHERE revision=?').get(rev.digest),
     approvals: db.prepare('SELECT kind,at FROM approvals WHERE revision=?').all(rev.digest) }
@@ -218,7 +258,8 @@ app.post('/api/publish', async req => {
       return { revision: previous.revision }
     }
     if (input.scene.version === 3) {
-      const key = input.scene.plan.storyboardId + '/' + input.scene.plan.sceneId
+      const { plan } = input.scene
+      const key = ('loomProjectId' in plan ? plan.loomProjectId + '/' : '') + plan.storyboardId + '/' + plan.sceneId
       const existing = db.prepare('SELECT digest, rev FROM drafts WHERE key=?').get(key)
       const digest = existing ? String(existing.digest) : hash(canonical({ draft: key }))
       for (const link of input.links) {
@@ -231,10 +272,12 @@ app.post('/api/publish', async req => {
         db.prepare('UPDATE revisions SET scene=?, links=? WHERE digest=?').run(JSON.stringify(input.scene), JSON.stringify(input.links), digest)
         db.prepare('DELETE FROM approvals WHERE revision=?').run(digest)
         db.prepare('DELETE FROM draft_reviews WHERE revision=?').run(digest)
+        db.prepare("UPDATE checklist_reviews SET selected='[]', version=version+1, approved_at=NULL, waivers='[]' WHERE draft=?").run(digest)
       }
       const now = new Date().toISOString()
       if (!existing) db.prepare('INSERT INTO drafts VALUES(?,?,1,?)').run(key, digest, now)
       else if (changed) db.prepare('UPDATE drafts SET rev=rev+1, updated=? WHERE key=?').run(now, key)
+      if (input.scene.checklist) db.prepare('INSERT OR IGNORE INTO checklist_reviews(draft) VALUES(?)').run(digest)
       mappings(revision(digest), false)
       db.prepare('INSERT INTO receipts VALUES(?,?,?)').run(input.request, checksum, digest)
       return { revision: digest }
@@ -276,7 +319,7 @@ app.post('/api/revision/:digest/remove', async req => {
   })
 })
 app.post('/api/revision/:digest/note', async req => {
-  requireRole(req.headers.authorization === 'Bearer ' + reviewToken)
+  requireOwner(req)
   const rev = getRevision(req.params)
   const note = noteSchema.parse(req.body)
   if (!rev.scene.scenarios.some(s => s.id === note.scenario) || note.tick > rev.scene.duration ||
@@ -285,16 +328,97 @@ app.post('/api/revision/:digest/note', async req => {
   return { id: Number(db.prepare('INSERT INTO notes(revision,data) VALUES(?,?)').run(rev.digest, JSON.stringify(note)).lastInsertRowid) }
 })
 app.post('/api/note/:id/decision', async req => {
-  requireRole(req.headers.authorization === 'Bearer ' + reviewToken)
+  requireOwner(req)
   const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.params)
   const { resolved } = z.object({ resolved: z.boolean() }).parse(req.body)
   if (!db.prepare('SELECT id FROM notes WHERE id=?').get(id)) throw bad('Note not found.', 404)
   db.prepare('INSERT INTO note_decisions(note,resolved,at) VALUES(?,?,?)').run(id, +resolved, new Date().toISOString())
   return { resolved }
 })
+function checklistReview(draft: string): ChecklistReview {
+  const row = db.prepare('SELECT * FROM checklist_reviews WHERE draft=?').get(draft)
+  if (!row) throw bad('Checklist review not found.', 404)
+  return {
+    selected: JSON.parse(String(row.selected)),
+    version: Number(row.version),
+    checklistRevision: Number(row.finalized_revision),
+    approvedAt: row.approved_at as string | null,
+    waivers: JSON.parse(String(row.waivers)),
+  }
+}
+
+const reviewVersion = { sceneRevision: z.number().int().positive(), version: z.number().int().nonnegative() }
+function withChecklist(req: FastifyRequest, expected: z.infer<z.ZodObject<typeof reviewVersion>>,
+  update: (draft: string, scene: Extract<ReturnType<typeof revision>['scene'], { version: 3 }>, review: ChecklistReview) => void) {
+  return transaction(() => {
+    const { digest, scene } = getRevision(req.params)
+    if (scene.version !== 3 || !scene.checklist) throw bad('Checklist draft required.', 404)
+    const draft = db.prepare('SELECT rev FROM drafts WHERE digest=?').get(digest)
+    const review = checklistReview(digest)
+    if (draft?.rev !== expected.sceneRevision || review.version !== expected.version) {
+      throw bad('The checklist changed. Reload it before reviewing.', 409)
+    }
+    update(digest, scene, review)
+    return checklistReview(digest)
+  })
+}
+
+app.post('/api/revision/:digest/checklist/select', async req => {
+  requireOwner(req)
+  const input = z.strictObject({ ...reviewVersion, itemId: z.string(), selected: z.boolean() }).parse(req.body)
+  return withChecklist(req, input, (draft, scene, review) => {
+    if (!scene.checklist!.items.some(item => item.id === input.itemId)) throw bad('Suggestion not found.', 404)
+    const selected = new Set(review.selected)
+    if (selected.has(input.itemId) === input.selected) return
+    if (input.selected) selected.add(input.itemId)
+    else selected.delete(input.itemId)
+    db.prepare("UPDATE checklist_reviews SET selected=?, version=version+1, approved_at=NULL, waivers='[]' WHERE draft=?")
+      .run(JSON.stringify([...selected].sort()), draft)
+  })
+})
+
+function checklistPlan(req: FastifyRequest) {
+  const { scene } = getRevision(req.params)
+  if (scene.version !== 3 || !scene.checklist || !('loomProjectId' in scene.plan)) {
+    throw bad('Checklist draft required.', 404)
+  }
+  return scene.plan
+}
+
+app.get('/api/revision/:digest/development-mode', async (req, reply) => {
+  reply.header('Cache-Control', 'no-store')
+  return readLoomMode(checklistPlan(req))
+})
+
+app.post('/api/revision/:digest/checklist/finalize', async req => {
+  requireOwner(req)
+  const input = z.strictObject({ ...reviewVersion, waivers: z.array(waiverSchema).max(256).default([]) }).parse(req.body)
+  const mode = await readLoomMode(checklistPlan(req))
+  return withChecklist(req, input, (draft, scene, review) => {
+    const { items, characterSpec } = scene.checklist!
+    if (review.approvedAt) return
+    const selected = new Set(review.selected)
+    for (const item of items.filter(item => selected.has(item.id))) {
+      const missing = dependencies(item, items).find(dependency => dependency && !selected.has(dependency.id))
+      if (missing) throw bad('Select ' + missing.label + ' before finalizing ' + item.label + '.', 409)
+    }
+    const checks = checkBehaviors(items, characterSpec, scene.objects)
+    const flagged = new Set([...selected].filter(id => Object.hasOwn(checks, id) && checks[id].some(check => check.status !== 'pass')))
+    const remaining = new Set(flagged)
+    for (const waiver of input.waivers) {
+      if (!remaining.delete(waiver.itemId)) throw bad('Each waiver must belong to one selected behavior with a flagged check.')
+    }
+    if (mode.effectiveMode === 'strict' && remaining.size) throw bad('Record a waiver reason for each selected behavior with a flagged check.', 409)
+    const waivers = input.waivers.sort((left, right) => left.itemId < right.itemId ? -1 : Number(left.itemId > right.itemId))
+    db.prepare('UPDATE checklist_reviews SET approved_at=?, waivers=?, version=version+1, finalized_revision=finalized_revision+1 WHERE draft=?')
+      .run(new Date().toISOString(), JSON.stringify(waivers), draft)
+  })
+})
+
 app.post('/api/revision/:digest/approve', async req => {
-  requireRole(req.headers.authorization === 'Bearer ' + reviewToken)
+  requireOwner(req)
   const rev = getRevision(req.params)
+  if (rev.scene.version === 3 && rev.scene.checklist) throw bad('Use checklist review for this draft.', 409)
   const { kind, review } = z.object({ kind: z.enum(['blockout', 'final']), review: draftReviewSchema.optional() }).parse(req.body)
   if (rev.scene.version === 3 && (kind !== 'final' || !review)) throw bad('Record what you checked to approve this exact draft.')
   if (kind === 'final' && rev.scene.version !== 3 && !rev.scene.room) throw bad('Publish a new revision to include the room before final approval.')
@@ -310,8 +434,9 @@ app.post('/api/revision/:digest/approve', async req => {
   return { kind }
 })
 app.post('/api/revision/:digest/export', async req => {
-  requireRole(req.headers.authorization === 'Bearer ' + reviewToken)
+  requireOwner(req)
   const rev = getRevision(req.params)
+  if (rev.scene.version === 3 && rev.scene.checklist) throw bad('Use checklist review for this draft.', 409)
   if (rev.scene.version !== 3 && !rev.scene.room) throw bad('Publish and approve a new revision that includes the room.')
   const approval = db.prepare("SELECT kind,at FROM approvals WHERE revision=? AND kind='final'").get(rev.digest)
   if (!approval) throw bad('Final approval is required.')
@@ -331,86 +456,6 @@ app.post('/api/revision/:digest/export', async req => {
     ...(rev.scene.version === 3 ? { draftReview: db.prepare('SELECT checked FROM draft_reviews WHERE revision=?').get(rev.digest) } : {}) }
   return { digest: hash(canonical(manifest)), package: { manifest, blobs } }
 })
-app.post('/api/assets/import', { bodyLimit: 190_000_000 }, async req => {
-  requireRole(req.headers.authorization === 'Bearer ' + reviewToken)
-  const { bundle, asset, expected } = z.object({
-    bundle: z.unknown(), asset: z.string().min(1), expected: sourceIdentity.optional(),
-  }).parse(req.body)
-  const { bytes, source } = await readAcceptedModel(bundle, asset)
-  if (expected && (source.project !== expected.project || source.asset !== expected.asset ||
-    source.revision !== expected.revision || source.hash !== expected.hash)) {
-    throw bad('The bundle does not match the owner-confirmed Mesh Foundry model revision.')
-  }
-  return storeModel(bytes, source, Boolean(expected))
-})
-
-app.post('/api/agent/assets/import', { bodyLimit: 190_000_000 }, async req => {
-  requireRole(req.headers.authorization === 'Bearer ' + authorToken)
-  const foundryDir = process.env.MESH_FOUNDRY_DATA_DIR ?? join(homedir(), 'Library/Application Support/Mesh Foundry')
-  const { bundle, expected, meshFoundryDataDir } = z.strictObject({
-    bundle: z.unknown(),
-    meshFoundryDataDir: z.string().refine(isAbsolute, 'Use an absolute Mesh Foundry data directory.').optional(),
-    expected: sourceIdentity.extend({ clips: z.array(z.string().min(1)) }),
-  }).parse(req.body)
-  let foundryPort = Number(process.env.SCENE_REHEARSAL_MESH_FOUNDRY_PORT)
-  if (!process.env.SCENE_REHEARSAL_MESH_FOUNDRY_PORT) {
-    try {
-      const { url } = JSON.parse(readFileSync(join(foundryDir, 'runtime.json'), 'utf8')) as { url: string }
-      foundryPort = Number(new URL(url).port)
-    } catch { /* not running */ }
-  }
-  if (!Number.isInteger(foundryPort) || foundryPort < 1024 || foundryPort > 65535 || foundryPort === port) {
-    throw bad('Start Mesh Foundry so Scene Rehearsal can find it.', 503)
-  }
-  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(expected.project)) throw bad('Invalid Mesh Foundry project ID.')
-  const { bytes, source } = await readAcceptedModel(bundle, expected.asset)
-  if (sourceKey(source) !== sourceKey(expected) || JSON.stringify(source.clips) !== JSON.stringify(expected.clips)) {
-    throw bad('The bundle does not match the copied model identity and clips.', 409)
-  }
-  let record: unknown
-  try {
-    const foundry = 'http://127.0.0.1:' + foundryPort
-    const options = { signal: AbortSignal.timeout(5000), redirect: 'error' } as const
-    const session = await fetch(foundry + '/api/session', options)
-    if (!session.ok) throw Error('Mesh Foundry session request failed.')
-    const { dataRoot } = z.object({ dataRoot: z.string().refine(isAbsolute) }).parse(await session.json())
-    if (realpathSync(dataRoot) !== realpathSync(meshFoundryDataDir ?? foundryDir)) {
-      throw bad('The configured Mesh Foundry service is running a different library than the copied prompt.', 409)
-    }
-    const response = await fetch(foundry + '/api/projects/' + encodeURIComponent(expected.project), options)
-    if (response.status === 404) throw bad('The configured Mesh Foundry library does not contain the source project.', 409)
-    if (!response.ok) throw Error('Mesh Foundry request failed.')
-    record = await response.json()
-  } catch (error) {
-    if ((error as { statusCode?: number }).statusCode === 409) throw error
-    throw bad('Could not read the configured local Mesh Foundry acceptance record.', 503)
-  }
-  if (sourceKey(acceptedModel(record, expected.asset)) !== sourceKey(expected)) {
-    throw bad('Mesh Foundry model acceptance changed. Copy a fresh handoff prompt.', 409)
-  }
-  return storeModel(bytes, source, true)
-})
-
-function storeModel(bytes: Buffer, source: z.infer<typeof sourceSchema>, checked: boolean) {
-  const key = sourceKey(source)
-  const destination = join(blobDir, source.hash)
-  const pending = destination + '.' + randomBytes(8).toString('hex')
-  writeFileSync(pending, bytes, { flag: 'wx', mode: 0o600 })
-  renameSync(pending, destination)
-  return transaction(() => {
-    const known = resolveSource({ hash: source.hash, source: key })
-    const record = sourceSchema.parse({ ...source, ownerChecked: checked || known?.ownerChecked ? true : undefined })
-    const serialized = JSON.stringify(record)
-    db.prepare('INSERT INTO asset_sources VALUES(?,?) ON CONFLICT(key) DO UPDATE SET source=excluded.source')
-      .run(key, serialized)
-    db.prepare('INSERT OR IGNORE INTO assets VALUES(?,?)').run(source.hash, serialized)
-    const legacy = resolveSource({ hash: source.hash })
-    if (legacy && sourceKey(legacy) === key && record.ownerChecked && !legacy.ownerChecked) {
-      db.prepare('UPDATE assets SET source=? WHERE hash=?').run(serialized, source.hash)
-    }
-    return { ...record, sourceKey: key }
-  })
-}
 app.get('/api/assets/:digest', async (req, reply) => {
   const { digest } = params.parse(req.params)
   if (!db.prepare('SELECT hash FROM assets WHERE hash=?').get(digest)) throw bad('Asset not found.', 404)

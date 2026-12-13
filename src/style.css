@@ -83,16 +83,9 @@ summary{cursor:pointer;font-size:.85rem}
 .select-footnote{border-top:1px solid var(--line)}
 .transport-button{display:inline-grid;place-items:center;width:38px;padding:0}
 .studio-tooltip{z-index:30;background:var(--surface-raised);border:1px solid var(--line);border-radius:6px;padding:.35rem .55rem;font-size:.8rem}
-.studio-disclosure{border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
-.studio-disclosure h3{margin:0}
-.studio-disclosure h3 button{display:flex;align-items:center;justify-content:space-between;gap:.5rem;width:100%;padding:.55rem 0;background:transparent;border:0;text-align:left;font-weight:600}
-.studio-disclosure h3 button:hover{color:var(--accent)}
-.studio-disclosure button svg{flex:none;transition:transform 160ms ease}
-.studio-disclosure button[data-state=open] svg{transform:rotate(90deg)}
-.studio-disclosure-content{padding-bottom:.65rem}
 .pin-summary{padding:.6rem .7rem;border:1px solid var(--line);border-radius:6px;background:var(--surface-raised);color:var(--soft)}
 @media(prefers-reduced-motion:reduce){
-  .select-chevron,.studio-disclosure button svg{transition:none}
+  .select-chevron{transition:none}
 }
 
 :root{view-transition-name:none}
@@ -198,7 +191,6 @@ summary{cursor:pointer;font-size:.85rem}
 .scene-status { padding: 10px; border-radius: 7px; background: var(--card); margin: 0; overflow-wrap: anywhere; }
 .scene-status dd { color: var(--soft); }
 input, textarea { border-radius: 7px; padding: 9px 10px; }
-input[type=file]::file-selector-button { font: inherit; color: var(--text); border: 0; border-radius: 6px; background: var(--surface-hover); padding: 6px 8px; margin-right: 8px; }
 .pin-summary { background: var(--card); }
 .dialog p { color: var(--soft); }
 @media (min-width: 901px) {
@@ -231,3 +223,38 @@ input[type=file]::file-selector-button { font: inherit; color: var(--text); bord
 }
 .objects button, .event-list li > div, .markers button { overflow-wrap: anywhere; }
 .event-list li > div, .markers button { min-width: 0; }
+
+.checklist fieldset {
+  min-inline-size: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.checklist legend { font-weight: 700; }
+.checklist ul {
+  display: grid;
+  gap: .75rem;
+  margin: .4rem 0 .85rem;
+  padding: 0;
+  list-style: none;
+}
+.checklist label.checklist-choice {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  gap: .5rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+.checklist input[type="checkbox"] {
+  width: 1rem;
+  min-height: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+.checklist-details {
+  padding-inline-start: 1.5rem;
+  overflow-wrap: anywhere;
+}
+
+.checklist-warning { color: var(--danger-text); }

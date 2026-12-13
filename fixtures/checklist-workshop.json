@@ -1,0 +1,41 @@
+{
+  "request": "fictional-checklist-workshop",
+  "scene": {
+    "version": 3,
+    "title": "Bell workshop",
+    "unit": "meter",
+    "up": "Y",
+    "duration": 100,
+    "plan": { "loomProjectId": "workshop", "storyboardId": "workshop-day", "sceneId": "bell-test", "loomContentRevision": 2 },
+    "intent": "Try the bell on the bench.",
+    "pendingChecks": [],
+    "objects": [
+      { "id": "bench", "label": "Workbench proxy", "placementId": "bench-by-door", "kind": "box",
+        "position": [0, 0.5, 1], "size": [2, 1, 1], "scale": [1, 1, 1], "rotation": [0, 0, 0] }
+    ],
+    "scenarios": [{ "id": "main", "label": "Bell test", "events": [] }],
+    "checklist": {
+      "version": 1,
+      "items": [
+        { "type": "space", "id": "workshop", "label": "Workshop floor", "dimensions": [5, 3, 4] },
+        { "type": "asset", "id": "bench-spec", "assetId": "bench", "label": "Workbench", "name": "Workbench",
+          "dimensions": [2, 1, 1], "pivot": { "anchor": "base-center", "position": [0, -0.5, 0] },
+          "clearances": [{ "id": "knees", "label": "Knee clearance", "center": [0, -0.15, 0.1], "size": [1, 0.7, 0.5], "rotationEuler": [0, 0, 0] }],
+          "scaleReference": { "assetId": "mechanic", "label": "Mechanic", "height": 1.6 } },
+        { "type": "placement", "id": "bench-by-door", "label": "Bench by the door", "assetId": "bench",
+          "spaceId": "workshop", "position": [0, 0, 1], "rotationEuler": [0, 0, 0] },
+        { "type": "behavior", "id": "ring", "label": "Test the bell", "name": "Test the bell", "trigger": "Interact at the bench",
+          "pin": { "type": "asset", "assetId": "bench", "placementId": "bench-by-door" },
+          "anchor": { "spaceId": "workshop", "position": [0, 0.9, 0.1], "facingYaw": 0 }, "pose": "standing",
+          "reachTargets": [{ "id": "press", "channel": "rightHand", "position": [0, 1.02, 0.58] }],
+          "clearances": [], "props": [{ "assetId": "bench", "placementId": "bench-by-door", "action": "touch" }],
+          "durationSeconds": 1.5, "loop": { "mode": "once" } }
+      ],
+      "characterSpec": {
+        "id": "mechanic", "name": "Fictional mechanic", "version": 1, "revision": "fixture-1",
+        "evidenceDigest": "sha256:6d0fee5a500aa646b464e73e59f32e14017bc51992a660d38ff6fce8566f6322",
+        "poses": { "standing": { "reach": { "rightHand": { "min": [-0.1, 0, 0], "max": [0.3, 0.4, 0.6] } }, "clearance": {} } }
+      }
+    }
+  }
+}

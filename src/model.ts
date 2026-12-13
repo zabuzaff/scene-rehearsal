@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { checklistSchema, checklistSource, previewCenter } from './checklist.ts'
 
 const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/)
 const loomId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/)
@@ -236,7 +237,8 @@ const buildHints = z.strictObject({
 const draftSchema = z.strictObject({
   version: z.literal(3), title: z.string().trim().min(1).max(120),
   unit: z.literal('meter'), up: z.literal('Y'), duration: tick.min(1),
-  plan: planIdentity,
+  plan: z.union([planIdentity, checklistSource]),
+  checklist: checklistSchema.optional(),
   intent, pendingChecks: z.array(intent).max(40),
   objects: z.array(z.strictObject({
     id: loomId, label: z.string().min(1).max(80), position: point,
@@ -244,8 +246,9 @@ const draftSchema = z.strictObject({
     size: roomSchema.element.shape.size,
     scale: z.tuple([z.number().positive(), z.number().positive(), z.number().positive()]),
     rotation: point,
+    placementId: loomId.optional(),
+    measurements: z.strictObject({ seatHeight: z.number().optional(), deskUnderside: z.number().optional() }).optional(),
     pieces: z.array(loomId).min(1).max(100).optional(),
-    asset: objectV2.shape.asset.unwrap().pick({ hash: true, node: true, source: true }).optional(),
     build: buildHints.optional(),
   })).min(1).max(128),
   scaleReference: z.strictObject({ asset: z.string().min(1).max(128), label: z.string().min(1).max(80).optional(), height: z.number().positive().max(100).optional() }).optional(),
@@ -259,6 +262,28 @@ const draftSchema = z.strictObject({
   })).min(1).max(16),
 }).superRefine((scene, ctx) => {
   const unique = (ids: string[]) => new Set(ids).size === ids.length
+  if (Boolean(scene.checklist) !== ('loomProjectId' in scene.plan)) {
+    ctx.addIssue({ code: 'custom', message: 'Checklist drafts require Loom project, storyboard, scene and content revision.' })
+  }
+  const checklistItems = scene.checklist?.items ?? []
+  const placements = checklistItems.filter(item => item.type === 'placement')
+  const matches = (left: number[], right: number[]) => left.every((value, axis) => Math.abs(value - right[axis]) <= 1e-6)
+  for (const object of scene.objects) {
+    if (!object.placementId) {
+      if (object.measurements) ctx.addIssue({ code: 'custom', message: 'Measurements need a placement placeholder.' })
+      continue
+    }
+    const placement = placements.find(item => item.id === object.placementId)
+    const asset = checklistItems.find(item => item.type === 'asset' && item.assetId === placement?.assetId)
+    if (!placement || asset?.type !== 'asset' || !matches(object.position, previewCenter(placement, asset)) ||
+        !matches(object.rotation, placement.rotationEuler) ||
+        !matches(object.size.map((length, axis) => length * object.scale[axis]), asset.dimensions)) {
+      ctx.addIssue({ code: 'custom', message: 'Placeholder ' + object.label + ' must match its placement and asset dimensions.' })
+    }
+  }
+  if (placements.some(placement => scene.objects.filter(object => object.placementId === placement.id).length !== 1)) {
+    ctx.addIssue({ code: 'custom', message: 'Each placement needs one placeholder preview.' })
+  }
   const pieceIds = scene.objects.flatMap(object => object.pieces ?? [])
   if (!unique([...scene.objects.map(o => o.id), ...pieceIds]) ||
       !unique(scene.scenarios.map(s => s.id)) ||
@@ -364,7 +389,9 @@ export function evaluate(scene: Manifest, scenario: string, tick: number) {
   }
 }
 
-export function assetClips(asset: NonNullable<SceneObject['asset']>) {
+export type AssetBinding = NonNullable<Extract<SceneObject, { asset?: unknown }>['asset']>
+
+export function assetClips(asset: AssetBinding) {
   return 'clip' in asset ? [asset.clip] : 'clips' in asset ? Object.values(asset.clips ?? {}) : []
 }
 

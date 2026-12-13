@@ -104,7 +104,7 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
     })
     const detachedScenes: T.Object3D[] = []
     let active = true
-    let pending = manifest.objects.filter(object => object.asset).length
+    let pending = manifest.objects.filter(object => 'asset' in object && object.asset).length
     let rendered = false
     for (const object of manifest.objects) {
       const group = new T.Group()
@@ -113,7 +113,7 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
       primitive(object, group)
       scene.add(group)
       groups.set(object.id, group)
-      const asset = object.asset
+      const asset = 'asset' in object ? object.asset : undefined
       if (asset) {
         new GLTFLoader().load('/api/assets/' + asset.hash, async gltf => {
           if (!active) { dispose(gltf.scene); return }
@@ -227,7 +227,7 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
           leg.rotation.x = moving ? Math.sin(frame.tick * .6) * (leg.name === 'left-leg' ? .45 : -.45) : 0
         }
         const animation = mixers.get(object.id)
-        const asset = object.asset
+        const asset = 'asset' in object ? object.asset : undefined
         if (manifest.version === 3 || !animation || !asset) continue
         const clip = 'clip' in asset ? asset.clip : actor && 'clips' in asset && asset.clips?.[actor.activity]
         const seconds = (actor?.clipTick ?? (object.id !== manifest.responder || walking ? frame.tick : 0)) / ticksPerSecond

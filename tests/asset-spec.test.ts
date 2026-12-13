@@ -7,74 +7,25 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { canonical, hash } from '../src/handoff.ts'
-import { manifestSchema } from '../src/model.ts'
-import { buildAssetSpec, contentDigest, specSchema } from '../src/spec.ts'
+import { canonical } from '../src/handoff.ts'
+import { checklistDigest } from '../src/spec.ts'
+import type { Waiver } from '../src/checklist.ts'
 
-const draft = () => {
-  const scene = manifestSchema.parse({
-    version: 3, title: 'Gate yard', unit: 'meter', up: 'Y', duration: 100,
-    plan: { storyboardId: 'yard', sceneId: 'gate' }, intent: 'Walk through the gate.', pendingChecks: [],
-    scaleReference: { asset: 'baseline-character', label: 'Baseline character', height: 1.75 },
-    objects: [
-      { id: 'floor', label: 'Floor', kind: 'box', position: [0, -.1, 0], size: [10, .2, 10], scale: [1, 1, 1], rotation: [0, 0, 0], build: { walkable: true } },
-      { id: 'gate', label: 'Gate', kind: 'box', position: [0, 1, -2], size: [1, 2, .2], scale: [2, 1, 1], rotation: [0, 0, 0],
-        build: { notes: 'Opens inward.', clearance: [{ id: 'passage', label: 'Door passage', size: [1.2, 2.1, 1], offset: [0, 0, .5] }] } },
-      { id: 'crate', label: 'Crate', kind: 'box', position: [3, .5, 1], size: [1, 1, 1], scale: [1, 1, 1], rotation: [0, Math.PI / 2, 0] },
-      { id: 'barrel', label: 'Barrel', kind: 'box', position: [0, .5, 1], size: [.6, 1, .6], scale: [1, 1, 1], rotation: [0, 0, 0] },
-    ],
-    scenarios: [{ id: 'main', label: 'Main', events: [
-      { id: 'walk', tick: 10, label: 'Walk to gate', intent: 'Player walks to the gate.', route: [[0, .05, 4], [0, .05, -1.6]], targets: [{ object: 'gate' }] },
-      { id: 'open', tick: 40, label: 'Gate opens', intent: 'The gate swings open.', targets: [{ object: 'gate', clip: 'open' }, { object: 'gate', clip: 'open' }] },
-    ] }],
-  })
-  assert.equal(scene.version, 3)
-  return scene as Extract<typeof scene, { version: 3 }>
-}
-const spec = (scene = draft(), approvedAt: string | null = '2026-11-22T00:00:00.000Z') =>
-  buildAssetSpec({ draftId: 'a'.repeat(64), draftRev: 3, scene, approvedAt, reviewChecked: approvedAt ? 'Checked.' : null })
-const piece = (s: ReturnType<typeof spec>, id: string) => s.pieces.find(p => p.id === id)!
+const vectors = [
+  ['{"z":2,"a":true}', '{"a":true,"z":2}', 'da052c406337c760913b699171f5fbe76c74cc8f0cc22403e1a44a6229f8fe3f'],
+  ['{"items":[{"z":"café ☕","a":[2,null,false]}],"approval":{"approvedAt":"2026-11-25T00:00:00.000Z"}}',
+    '{"approval":{"approvedAt":"2026-11-25T00:00:00.000Z"},"items":[{"a":[2,null,false],"z":"café ☕"}]}',
+    'eb1afc3f65b686df4b8ee84c61e9eb046a50d17cff1a934f59cbe320ee1e8c3d'],
+  ['{"2":-0,"10":0.0000001,"é":[1e21,0.30]}', '{"10":1e-7,"2":0,"é":[1e+21,0.3]}',
+    '1a8914335224e5383781ac8e840d07063e053edfaca3b9539b610b0841da46fc'],
+]
 
-test('the spec reports real dimensions, pivot, interaction, clips and scale reference', () => {
-  const s = spec()
-  assert.deepEqual(specSchema.parse(s), s)
-  assert.deepEqual(piece(s, 'gate').dimensions, [2, 2, .2])
-  assert.deepEqual(piece(s, 'gate').pivot, { anchor: 'base-center', position: [0, 0, -2] })
-  assert.equal(piece(s, 'gate').interactive, true)
-  assert.deepEqual(piece(s, 'gate').animationClips, ['open'])
-  assert.equal(piece(s, 'crate').interactive, false)
-  assert.deepEqual(s.scaleReference, { asset: 'baseline-character', label: 'Baseline character', height: 1.75 })
-  assert.ok(piece(s, 'gate').placementNotes.includes('Opens inward.'))
-  const { specDigest, ...body } = s
-  assert.equal(specDigest, hash(canonical(body)))
-})
-
-test('clearance includes authored passages and walk routes, and flags placeholder intersections', () => {
-  const s = spec()
-  const gate = piece(s, 'gate').clearance
-  assert.deepEqual(gate.find(c => c.kind === 'authored'), { id: 'passage', label: 'Door passage', kind: 'authored', center: [0, 1, -1.5], size: [1.2, 2.1, 1], rotationEuler: [0, 0, 0], intersectsPlaceholder: false })
-  const route = gate.find(c => c.kind === 'route')!
-  assert.deepEqual(route.size, [6.6, 1.8, 1])
-  assert.equal(route.cue?.event, 'walk')
-  assert.equal(route.intersectsPlaceholder, true)
-  assert.ok(s.warnings.some(w => w.startsWith('gate intersects')))
-  // The barrel sits in the lane; the walkable floor and the far crate do not get route clearance.
-  assert.equal(piece(s, 'barrel').clearance.find(c => c.kind === 'route')?.intersectsPlaceholder, true)
-  assert.equal(piece(s, 'floor').clearance.length, 0)
-  assert.equal(piece(s, 'crate').clearance.length, 0)
-})
-
-test('rotation, anchor and digest follow the draft content', () => {
-  const scene = draft()
-  const tilted = { ...scene, objects: scene.objects.map(o => o.id === 'crate' ? { ...o, rotation: [0, 0, 0] as [number, number, number], build: { anchor: 'center' as const } } : o) }
-  assert.deepEqual(piece(spec(tilted), 'crate').pivot, { anchor: 'center', position: [3, .5, 1] })
-  const edited = { ...scene, intent: 'Changed.' }
-  assert.notEqual(contentDigest(edited), contentDigest(scene))
-  assert.equal(spec(scene).source.contentDigest, contentDigest(scene))
-  assert.equal(spec(scene).source.approved, true)
-  assert.equal(spec(scene, null).source.approved, false)
-  assert.notEqual(spec(edited).specDigest, spec(scene).specDigest)
-  assert.throws(() => manifestSchema.parse({ ...scene, scenarios: [{ ...scene.scenarios[0], events: [{ id: 'x', tick: 1, label: 'x', intent: 'x', targets: [{ object: 'missing' }] }] }] }))
+test('canonical JSON matches the published C2 vectors', () => {
+  for (const [input, encoded, digest] of vectors) {
+    assert.equal(canonical(JSON.parse(input)), encoded)
+    assert.equal(checklistDigest(JSON.parse(input)), 'sha256:' + digest)
+  }
+  assert.throws(() => checklistDigest({ height: Infinity }), /finite numbers/)
 })
 
 async function freePort() {
@@ -85,11 +36,12 @@ async function freePort() {
   return port
 }
 
-test('the service serves the spec, detects staleness, and refuses a second instance', { timeout: 20000 }, async () => {
+test('C2 exports only finalized selections and detects staleness; status reports the single instance', { timeout: 20000 }, async () => {
   const port = await freePort()
   const root = await mkdtemp(join(await realpath(tmpdir()), 'rehearsal-spec-'))
   const origin = 'http://127.0.0.1:' + port
-  const env = { ...process.env, SCENE_REHEARSAL_DATA_DIR: root, SCENE_REHEARSAL_PORT: String(port) }
+  const env = { ...process.env, SCENE_REHEARSAL_DATA_DIR: root, SCENE_REHEARSAL_PORT: String(port),
+    SCENE_LOOM_CLI_DIR: '', SCENE_LOOM_DATA_DIR: '' }
   const service = spawn(process.execPath, ['server.ts'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   try {
     await new Promise<void>((resolve, reject) => {
@@ -98,27 +50,93 @@ test('the service serves the spec, detects staleness, and refuses a second insta
     })
     const run = (args: string[], file = 'cli.ts') => promisify(execFile)(process.execPath, [file, ...args], { env })
     const cli = async (...args: string[]) => JSON.parse((await run(args)).stdout)
-    const scene = draft()
+    const request = JSON.parse(await readFile(new URL('../fixtures/checklist-workshop.json', import.meta.url), 'utf8'))
+    const { scene } = request
+    scene.checklist.items[3].reachTargets[0].position[2] = 1.5
     const author = await readFile(join(root, 'author.token'), 'utf8')
-    const { token } = await (await fetch(origin + '/api/session')).json()
-    const post = (path: string, body: unknown, credential: string) => fetch(origin + '/api/' + path, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential }, body: JSON.stringify(body),
+    const session = await fetch(origin + '/api/session', { headers: { 'sec-fetch-site': 'same-origin' } })
+    const cookie = session.headers.get('set-cookie')!.split(';')[0]
+    const post = (path: string, body: unknown, credential?: string) => fetch(origin + '/api/' + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', origin, ...(credential ? { Authorization: 'Bearer ' + credential } : { cookie }) }, body: JSON.stringify(body),
     })
-    const { revision } = await (await post('publish', { request: 'spec-1', scene }, author)).json()
-    await assert.rejects(run(['spec', revision]), /Accept this draft/)
-    const preview = await cli('spec', 'yard/gate', '--unapproved')
-    assert.equal(preview.source.approved, false)
-    assert.ok((await post('revision/' + revision + '/approve', { kind: 'final', review: { checked: 'Checked.' } }, token)).ok)
+    const published = await post('publish', request, author)
+    assert.ok(published.ok)
+    const { revision } = await published.json()
+    const path = 'revision/' + revision + '/checklist/'
+    const select = (itemId: string, version: number) =>
+      post(path + 'select', { itemId, version, sceneRevision: 1, selected: true })
+    const finalize = (version: number, waivers: Waiver[] = []) =>
+      post(path + 'finalize', { version, waivers, sceneRevision: 1 })
+    const exportURL = origin + '/api/spec?scene=' + revision
+    const handoff = (checklistRevision: number) => fetch(origin + '/api/revision/' + revision +
+      '/handoff-prompt?checklistRevision=' + checklistRevision)
+    const output = join(root, 'spec.json')
+    const rejected = (code: number) => (error: { code: number }) => error.code === code
+    assert.equal((await fetch(exportURL)).status, 409)
+    assert.equal((await handoff(1)).status, 409)
+    await assert.rejects(run(['spec', revision, '--out', output]), rejected(4))
+    await assert.rejects(readFile(output), { code: 'ENOENT' })
+    assert.equal((await fetch(exportURL + '&unapproved=1')).status, 400)
+    assert.ok((await select('workshop', 0)).ok)
+    assert.equal((await fetch(exportURL)).status, 409)
+    assert.ok((await finalize(1)).ok)
     const approved = await cli('spec', revision)
-    assert.deepEqual(specSchema.parse(approved), approved)
-    assert.equal(approved.source.approved, true)
-    assert.equal(approved.source.contentDigest, contentDigest(scene))
-    assert.deepEqual(await cli('spec', revision), approved)
-    const fresh = await cli('spec', revision, '--expect', approved.source.contentDigest)
-    assert.equal(fresh.check.stale, false)
-    // An edit makes the earlier spec stale and clears approval.
-    assert.ok((await post('publish', { request: 'spec-2', scene: { ...scene, intent: 'Revised.' } }, author)).ok)
-    await assert.rejects(run(['spec', revision, '--expect', approved.source.contentDigest, '--unapproved']), (error: { code: number; stdout: string }) => error.code === 3 && JSON.parse(error.stdout).check.stale === true)
+    assert.equal(approved.format, 'scene-rehearsal-approved-checklist')
+    assert.deepEqual(approved.items.map((item: { id: string }) => item.id), ['workshop'])
+    assert.equal(Object.hasOwn(approved, 'characterSpec'), false)
+    assert.equal(Object.hasOwn(approved, 'objects'), false)
+    const { prompt: noAssetPrompt } = await (await handoff(1)).json()
+    assert.match(noAssetPrompt, /Request index:\n\[\]/)
+    assert.doesNotMatch(noAssetPrompt, /Workbench|Test the bell/)
+    assert.deepEqual(approved.source, {
+      loomProjectId: 'workshop', storyboardId: 'workshop-day', sceneId: 'bell-test', loomContentRevision: 2,
+      draftId: revision, sceneRevision: 1, checklistRevision: 1,
+      contentDigest: checklistDigest({ draftContentDigest: checklistDigest(scene), selectedItemIds: ['workshop'] }),
+    })
+    const { specDigest, ...body } = approved
+    assert.equal(specDigest, checklistDigest(body))
+    assert.deepEqual(await cli('spec', revision, '--expect', approved.source.contentDigest), approved)
+    assert.deepEqual(await cli('spec', revision, '--out', output), {
+      written: output, contentDigest: approved.source.contentDigest, specDigest,
+    })
+    assert.deepEqual(JSON.parse(await readFile(output, 'utf8')), approved)
+
+    assert.ok((await select('bench-by-door', 2)).ok)
+    await assert.rejects(run(['spec', revision, '--expect', approved.source.contentDigest]), rejected(4))
+    assert.ok((await select('bench-spec', 3)).ok)
+    assert.ok((await select('ring', 4)).ok)
+    const waivers = [{ itemId: 'ring', reason: 'Adjust the hand target in the game.' }]
+    assert.ok((await finalize(5, waivers)).ok)
+    const updated = await cli('spec', revision)
+    assert.equal(updated.source.sceneRevision, 1)
+    assert.equal(updated.source.checklistRevision, 2)
+    assert.notEqual(updated.source.contentDigest, approved.source.contentDigest)
+    assert.deepEqual(updated.approval.waivers, waivers)
+    const { id, version, revision: characterRevision, evidenceDigest } = scene.checklist.characterSpec
+    assert.deepEqual(updated.characterSpec, { id, version, revision: characterRevision, evidenceDigest })
+    assert.deepEqual(updated.items, scene.checklist.items)
+    assert.equal((await handoff(1)).status, 409)
+    const { prompt } = await (await handoff(2)).json()
+    assert.match(prompt, /Stage: Mesh Foundry standard 2D concept intake/)
+    assert.ok(prompt.includes(updated.specDigest))
+    const [, index, embedded] = prompt.match(/Request index:\n([\s\S]+)\n\nApproved checklist JSON \(import as-is\):\n([\s\S]+)$/)
+    assert.deepEqual(JSON.parse(index), [{ assetId: 'bench', specItemId: 'bench-spec',
+      placementIds: ['bench-by-door'], behaviorIds: ['ring'] }])
+    assert.deepEqual(JSON.parse(embedded), updated)
+    const expected = approved.source.contentDigest
+    const stale = { check: { expected, current: updated.source.contentDigest, stale: true } }
+    const staleResponse = await fetch(exportURL + '&expect=' + expected)
+    assert.equal(staleResponse.status, 409)
+    assert.deepEqual(await staleResponse.json(), stale)
+    await assert.rejects(run(['spec', revision, '--expect', expected, '--out', output]),
+      (error: { code: number; stdout: string }) => {
+        assert.equal(error.code, 3)
+        assert.deepEqual(JSON.parse(error.stdout), stale)
+        return true
+      })
+    assert.deepEqual(JSON.parse(await readFile(output, 'utf8')), approved)
+    assert.ok((await post('publish', { request: 'spec-edit', scene: { ...scene, intent: 'Revised.' } }, author)).ok)
+    await assert.rejects(run(['spec', revision, '--expect', updated.source.contentDigest]), rejected(4))
 
     // Status and the second-start message report the running instance.
     const status = JSON.parse((await run(['--status'], 'server.ts')).stdout)

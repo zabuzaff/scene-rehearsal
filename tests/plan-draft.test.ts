@@ -38,7 +38,7 @@ test('publish, play, review and export a placeholder draft beside a legacy histo
     assert.equal(scene.version, 3)
     assert.equal(draft.parent, null)
     assert.deepEqual(draft.approvals, [])
-    assert.ok(scene.objects.every(object => !object.asset))
+    assert.ok(scene.objects.every(object => !('asset' in object)))
     assert.deepEqual(await cli('read', legacy.revision), initial)
     assert.equal(evaluate(initial.scene, 'interruption', 98).actors[0].activity, 'inspect')
     const list = await cli('list')
@@ -49,12 +49,18 @@ test('publish, play, review and export a placeholder draft beside a legacy histo
     assert.equal(evaluate(scene, 'arrival', 10).activity, 'Cross the landing')
     assert.equal(evaluate(scene, 'arrival', 30).activity, 'Reveal the beacon')
     assert.equal(evaluate(scene, 'arrival', 0).activity, 'Placement preview')
-    const { token } = await (await fetch(origin + '/api/session')).json()
+    const session = await fetch(origin + '/api/session', { headers: { 'Sec-Fetch-Site': 'same-origin' } })
+    const cookie = session.headers.get('set-cookie')!.split(';')[0]
     const author = await readFile(join(root, 'author.token'), 'utf8')
-    const post = (path: string, body: unknown, credential = token) => fetch(origin + '/api/' + path, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential },
+    const post = (path: string, body: unknown, credential?: string) => fetch(origin + '/api/' + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', origin, ...(credential ? { Authorization: 'Bearer ' + credential } : { cookie }) },
       body: JSON.stringify(body),
     })
+    assert.equal((await post('assets/import', {})).status, 404)
+    assert.equal((await post('agent/assets/import', {}, author)).status, 404)
+    await assert.rejects(cli('import-model', sample), /Use list, read DIGEST/)
+    const withBinding = { ...scene, objects: scene.objects.map(object => ({ ...object, asset: { hash: 'a'.repeat(64) } })) }
+    assert.equal((await post('publish', { request: 'with-binding', scene: withBinding }, author)).status, 400)
     const path = 'revision/' + draft.digest + '/'
     const review = { checked: 'Inspected grouped placement, the traversal cue and beacon framing.' }
     assert.equal((await post(path + 'export', {})).status, 400)
@@ -92,7 +98,7 @@ test('publish, play, review and export a placeholder draft beside a legacy histo
     assert.deepEqual(await cli('publish', sample), published)
     // Old history can be removed, a scene's live draft cannot.
     assert.equal((await post('revision/' + draft.digest + '/remove', {}, author)).status, 409)
-    assert.equal((await post('revision/' + legacy.revision + '/remove', {}, token)).status, 403)
+    assert.equal((await post('revision/' + legacy.revision + '/remove', {})).status, 403)
     assert.deepEqual(await cli('remove', legacy.revision), { removed: legacy.revision })
     assert.equal((await cli('list')).head, undefined)
     assert.ok((await cli('read', draft.digest)).notes.length === 1)

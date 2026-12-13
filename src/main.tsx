@@ -7,27 +7,26 @@ import { lazy, Suspense, useRef } from 'react'
 import { defaultView, draftOverview, type View, type Pick } from './view'
 const Viewport = lazy(() => import('./Viewport'))
 import { StudioSelect } from './StudioSelect'
-import { Disclosure, TransportButton } from './StudioControls'
+import { TransportButton } from './StudioControls'
 import './style.css'
+import { ChecklistPanel } from './ChecklistPanel'
+import type { ChecklistReview } from './checklist'
+import type { ChecklistChecks } from './checklist-checks'
+import type { LoomMode } from './loom-mode'
 
-const reviewPrompt = (origin: string, digest: string, scenario: string, title: string) => `You are an independent reviewer of a Scene Rehearsal placeholder draft. Stay read-only: change nothing in Rehearsal, Scene Loom or any game.
+import { reviewPrompt } from './prompts'
 
-Draft: ${title}
-Open: ${origin}/revision/${digest}/${scenario}
-Read it with the Scene Rehearsal CLI from its checkout: npm --silent run cli -- read ${digest} (the CLI finds the service by itself, so use no environment variables or paths).
-
-Check the placements and stable piece IDs, units (meters, Y-up, XYZ radians), scenarios and timing, camera and traversal cues, intended behaviors and pending checks against the scene's intent. Look for overlaps, wrong scale, missing or duplicated pieces, cues that do not match behaviors, and anything that would mislead the game implementation. Finish with a short verdict, numbered findings (what, where, why it matters) and one paste-ready correction instruction for the builder chat that updates this same draft. I will send it back myself and accept the draft in Rehearsal when it is right.`
 type Summary = { digest: string; parent: string | null; title: string }
 type Note = View & { id: number; revision: string; scenario: string; tick: number; end?: number; text: string; resolved: boolean } & Partial<Pick>
-type Revision = Summary & { draftRev?: number; scene: Manifest; sources: { object: string; project: string; asset: string; revision: string; hash: string }[]; notes: Note[]; draftReview?: { checked: string }; approvals: { kind: string; at: string }[] }
+type Revision = Summary & { draftRev?: number; checklistReview?: ChecklistReview; checklistChecks?: ChecklistChecks; scene: Manifest; sources: { object: string; project: string; asset: string; revision: string; hash: string }[]; notes: Note[]; draftReview?: { checked: string }; approvals: { kind: string; at: string }[] }
 
-async function api<T>(url: string, body?: unknown): Promise<T> {
-  const session = body === undefined ? undefined : await api<{ token: string }>('session')
-  const response = await fetch('/api/' + url, session ? {
+async function api<T>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  if (body !== undefined) await api('session')
+  const response = await fetch('/api/' + url, body !== undefined ? {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.token },
-    body: JSON.stringify(body),
-  } : undefined)
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal,
+  } : { signal })
   const data = await response.json()
   if (!response.ok) throw Error(data.error)
   return data
@@ -90,6 +89,8 @@ function Workbench({ revisions, onPickerOpen }: {
   const { search } = useLocation()
   const navigate = useNavigate()
   const [rev, setRev] = useState<Revision>()
+  const [loomMode, setLoomMode] = useState<LoomMode>({ live: false, effectiveMode: 'strict' })
+  const hasChecklist = Boolean(rev?.checklistReview)
   const [loadError, setLoadError] = useState('')
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')
@@ -123,6 +124,20 @@ function Workbench({ revisions, onPickerOpen }: {
     }).catch(err => { if (live) setLoadError(message(err)) })
     return () => { live = false }
   }, [digest])
+  useEffect(() => {
+    if (!hasChecklist) return
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    const refreshMode = async () => {
+      let mode: LoomMode = { live: false, effectiveMode: 'strict' }
+      try { mode = await api<LoomMode>('revision/' + digest + '/development-mode', undefined, AbortSignal.timeout(3500)) } catch {}
+      if (!active) return
+      setLoomMode(mode)
+      timer = setTimeout(() => void refreshMode(), 5000)
+    }
+    void refreshMode()
+    return () => { active = false; clearTimeout(timer) }
+  }, [digest, hasChecklist])
   useEffect(() => {
     const id = new URLSearchParams(search).get('note')
     const note = id && rev?.notes.find(n => String(n.id) === id && n.revision === digest)
@@ -219,7 +234,7 @@ function Workbench({ revisions, onPickerOpen }: {
     setRestore(note)
     if (scenario.id !== note.scenario) changeScenario(note.scenario)
   }
-  const mapped = scene.objects.filter(object => object.asset).length
+  const mapped = scene.objects.filter(object => 'asset' in object && object.asset).length
   const missing = scene.objects.filter(missingAsset)
   const draft = scene.version === 3 ? scene : undefined
   const exportable = scene.version === 3 || Boolean(scene.room)
@@ -234,9 +249,18 @@ function Workbench({ revisions, onPickerOpen }: {
       setStatus(draft ? 'Draft approved. Export the placement and intent for implementation.' : 'Revision accepted.')
     }).finally(() => setAccepting(false))
   }
+  const copyReview = () => void act(async () => {
+    await navigator.clipboard.writeText(reviewPrompt(window.location.origin, digest, scenario.id, scene.title, rev.draftRev))
+    setStatus('Review prompt copied.')
+  })
+  const copyFoundryHandoff = () => void act(async () => {
+    const { prompt } = await api<{ prompt: string }>('revision/' + digest + '/handoff-prompt?checklistRevision=' + rev.checklistReview?.checklistRevision)
+    await navigator.clipboard.writeText(prompt)
+    setStatus('Foundry handoff prompt copied.')
+  })
   return <section className="workbench">
     <div className="workbench-header"><div><h1>{scene.title}</h1>
-      <p className="revision">Revision <code>{digest.slice(0, 10)}</code> <span>·</span> {rev.approvals.some(a => a.kind === 'final') ? exportable ? 'Approved for implementation' : 'Legacy approval · republish to export' : rev.approvals.length ? 'Blockout approved' : draft ? 'Placeholder draft' : mapped ? 'Asset review' : 'Blockout'}</p></div>
+      <p className="revision">Revision <code>{digest.slice(0, 10)}</code> <span>·</span> {rev.checklistReview ? rev.checklistReview.approvedAt ? 'Checklist finalized' : 'Checklist draft' : rev.approvals.some(a => a.kind === 'final') ? exportable ? 'Approved for implementation' : 'Legacy approval · republish to export' : rev.approvals.length ? 'Blockout approved' : draft ? 'Placeholder draft' : mapped ? 'Asset review' : 'Blockout'}</p></div>
       <div className="actions"><StudioSelect label="Scenario" value={scenario.id} options={scene.scenarios.map(item => ({ value: item.id, label: item.label }))} onChange={changeScenario}/>
         <StudioSelect label="Compare revision" onOpenChange={onPickerOpen} value={old?.digest ?? ''} options={[{ value: '', label: 'Compare revision', description: 'Focus on one revision' }, ...revisions.filter(r => r.digest !== digest).map(r => ({ value: r.digest, label: r.digest.slice(0, 10), description: r.title }))]} onChange={id => {
           if (!id) setOld(undefined)
@@ -294,7 +318,7 @@ function Workbench({ revisions, onPickerOpen }: {
           </Tabs.Content>
           <Tabs.Content value="objects" className="pane"><h2>Scene objects</h2><ul className="objects">
             {scene.objects.map(object => {
-              const asset = object.asset
+              const asset = 'asset' in object ? object.asset : undefined
               const source = rev.sources.find(source => source.object === object.id)
               const clips = asset && 'clips' in asset ? Object.entries(asset.clips ?? {}) : []
               const missing = missingActivities(object)
@@ -336,34 +360,22 @@ function Workbench({ revisions, onPickerOpen }: {
             </li>)}</ul>
           </Tabs.Content>
         </Tabs.Root>
-        <section className="handoff"><h2>Revision handoff</h2>
+        {draft?.checklist && rev.checklistReview ? <ChecklistPanel key={rev.draftRev} items={draft.checklist.items} checks={rev.checklistChecks ?? {}} review={rev.checklistReview} mode={loomMode}
+          character={draft.checklist.characterSpec}
+          save={(action, body) => act(async () => {
+            const checklistReview = await api<ChecklistReview>('revision/' + digest + '/checklist/' + action,
+              { ...body, sceneRevision: rev.draftRev, version: rev.checklistReview?.version })
+            setRev(current => current?.digest === digest && current.draftRev === rev.draftRev ? { ...current, checklistReview } : current)
+          })}>
+          <button onClick={copyReview}>Copy review prompt</button>
+          {rev.checklistReview.approvedAt && <button onClick={copyFoundryHandoff}>Copy Foundry handoff prompt</button>}
+        </ChecklistPanel> : <section className="handoff"><h2>Revision handoff</h2>
           {missing.length > 0 && <p className="muted">Required model or clip missing for {missing.map(o => o.label).join(', ')}.</p>}
           {!exportable && <p className="muted">Publish a new revision to include the room in final approval.</p>}
           {!draft && exportable && !missing.length && !finalReady && <p className="muted">Final approval requires a rendered scene with all mapped models and clips.</p>}
-          <Disclosure title="Optional model import"><form onSubmit={event => {
-            event.preventDefault()
-            const fields = new FormData(event.currentTarget)
-            void act(async () => {
-              const file = fields.get('bundle')
-              if (!(file instanceof File) || !file.size || file.size > 180_000_000) throw Error('Choose a Mesh Foundry bundle under 180 MB.')
-              const asset = fields.get('asset')
-              const expected = scene.version !== 1 ? { asset, project: fields.get('project'),
-                revision: fields.get('revision'), hash: fields.get('hash') } : undefined
-              const result = await api<{ hash: string; sourceKey: string; clips: string[] }>('assets/import', { asset, expected, bundle: JSON.parse(await file.text()) })
-              setStatus('Imported ' + result.hash + (scene.version !== 1 ? '. Source key: ' + result.sourceKey : '') + '. Clips: ' + result.clips.join(', ') + '. Publish a revision mapping the model through the CLI.')
-            })
-          }}><label>Project bundle<input type="file" name="bundle" accept=".json" required/></label><label>Asset ID<input name="asset" required/></label>{scene.version !== 1 && <>
-              <p>Enter the exact accepted model details from the owner-controlled Mesh Foundry project record.</p>
-              <label>Mesh Foundry project ID<input name="project" required/></label>
-              <label>Accepted model revision ID<input name="revision" required/></label>
-              <label>GLB SHA-256<input name="hash" pattern="[0-9a-f]{64}" required/></label>
-            </>}<button>Import model</button></form></Disclosure>
           {draft ? <>
             <p className="asset-id">Loom {draft.plan.storyboardId} / {draft.plan.sceneId}{rev.draftRev ? <> · Draft update {rev.draftRev}</> : null}</p>
-            <button onClick={() => void act(async () => {
-              await navigator.clipboard.writeText(reviewPrompt(window.location.origin, digest, scenario.id, rev.scene.title))
-              setStatus('Review prompt copied. Paste it into a new chat.')
-            })}>Copy review prompt</button>
+            <button onClick={copyReview}>Copy review prompt</button>
             {accepted ? <><p>Checked by owner</p><p>{rev.draftReview?.checked}</p><p>Export the approved placement and intent for implementation.</p></> :
               <><p>Inspect placement and playback, then record what you checked. Use Feedback for changes needed.</p>
                 <label>What did you check?<textarea required maxLength={2000} rows={3} value={checked} onChange={event => setChecked(event.target.value)}/></label>
@@ -380,7 +392,7 @@ function Workbench({ revisions, onPickerOpen }: {
             setExportDigest(result.digest)
           })}>{draft ? 'Export implementation handoff' : 'Export approved package'}</button>}
           {exportDigest && <label>Confirm this digest separately with the consumer<input readOnly value={exportDigest}/></label>}
-        </section>
+        </section>}
         {status && <p className="notice" role="status">{status}</p>}
         {error && <p className="notice error" role="alert">{error}</p>}
       </aside>

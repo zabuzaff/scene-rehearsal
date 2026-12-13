@@ -1,5 +1,7 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { parseArgs } from 'node:util'
 import { isAbsolute, join } from 'node:path'
 import { homedir } from 'node:os'
 import { verifyPackage } from './src/handoff.ts'
@@ -17,50 +19,68 @@ async function locate(root: string) {
   return info!.url
 }
 
-const flags = process.argv.slice(2)
-const flag = (name: string, value = false) => { const i = flags.indexOf(name); if (i < 0) return undefined; const [, v] = flags.splice(i, value ? 2 : 1); return value ? v ?? (() => { throw Error(name + ' needs a value.') })() : 'yes' }
-const specFlags = { unapproved: flag('--unapproved'), expect: flag('--expect', true), out: flag('--out', true) }
-const [command, file, digest] = flags
+const [command, ...args] = process.argv.slice(2)
 try {
   const root = process.env.SCENE_REHEARSAL_DATA_DIR ?? join(homedir(), 'Library/Application Support/Scene Rehearsal')
-  const origin = command === 'verify' ? '' : await locate(root)
   let result
   if (command === 'verify') {
+    const [file, digest] = args
     result = verifyPackage(JSON.parse(readFileSync(file, 'utf8')), new Set([digest]))
-  } else {
-    if (command === 'spec') {
-      if (!file) throw Error('Use spec DRAFT_ID_OR_STORYBOARD/SCENE [--expect CONTENT_DIGEST] [--unapproved] [--out FILE].')
-      const query = new URLSearchParams({ scene: file, ...(specFlags.unapproved ? { unapproved: '1' } : {}), ...(specFlags.expect ? { expect: specFlags.expect } : {}) })
-      const response = await fetch(origin + '/api/spec?' + query)
-      const spec = await response.json()
-      if (!response.ok) throw Error(spec.error)
-      if (specFlags.out) {
-        if (!isAbsolute(specFlags.out)) throw Error('Use an absolute --out path.')
-        const pending = specFlags.out + '.' + process.pid + '.tmp'
-        writeFileSync(pending, JSON.stringify(spec, null, 2) + '\n', { mode: 0o600 })
-        renameSync(pending, specFlags.out)
+  } else if (command === 'spec') {
+    const { values, positionals } = parseArgs({
+      args, allowPositionals: true,
+      options: { expect: { type: 'string' }, out: { type: 'string' } },
+    })
+    if (positionals.length !== 1) throw Error('Use spec DRAFT_ID [--expect CONTENT_DIGEST] [--out FILE].')
+    if (values.out !== undefined && !isAbsolute(values.out)) throw Error('Use an absolute --out path.')
+    const query = new URLSearchParams({ scene: positionals[0], ...(values.expect !== undefined ? { expect: values.expect } : {}) })
+    const origin = await locate(root)
+    const response = await fetch(origin + '/api/spec?' + query)
+    const spec = await response.json()
+    if (response.status === 409 && spec.check?.stale) {
+      process.exitCode = 3
+      result = spec
+    } else if (response.status === 409 && spec.code === 'CHECKLIST_UNAPPROVED') {
+      process.exitCode = 4
+      result = spec
+    } else if (!response.ok) {
+      throw Error(spec.error)
+    } else {
+      if (spec.format !== 'scene-rehearsal-approved-checklist' || spec.version !== 1) {
+        throw Error('The running service does not provide the approved checklist format.')
       }
-      result = (specFlags.out ? { written: specFlags.out, contentDigest: spec.source.contentDigest, specDigest: spec.specDigest, ...(spec.check ? { check: spec.check } : {}) } : spec)
-      if (spec.check?.stale) process.exitCode = 3
+      if (values.out) {
+        const pending = values.out + '.' + randomBytes(8).toString('hex') + '.tmp'
+        const descriptor = openSync(pending, 'wx', 0o600)
+        try {
+          try {
+            writeFileSync(descriptor, JSON.stringify(spec, null, 2) + '\n')
+          } finally {
+            closeSync(descriptor)
+          }
+          renameSync(pending, values.out)
+        } finally {
+          rmSync(pending, { force: true })
+        }
+        result = { written: values.out, contentDigest: spec.source.contentDigest, specDigest: spec.specDigest }
+      } else {
+        result = spec
+      }
     }
-    if (command !== 'spec') {
+  } else {
+    const [file] = args
     const publish = command === 'publish'
-    const importing = command === 'import-model'
     const removing = command === 'remove'
-    const path = importing ? '/api/agent/assets/import' : publish ? '/api/publish' : removing ? '/api/revision/' + encodeURIComponent(file) + '/remove' : command === 'read' ? '/api/revision/' + encodeURIComponent(file) : '/api/library'
-    if (!['publish', 'read', 'list', 'import-model', 'remove'].includes(command)) throw Error('Use list, read DIGEST, remove DIGEST, spec DRAFT, publish FILE, import-model REQUEST, or verify PACKAGE TRUSTED_DIGEST.')
-    let body = publish || importing ? readFileSync(file, 'utf8') : removing ? '{}' : undefined
-    if (importing) {
-      const { bundlePath, meshFoundryDataDir, expected } = JSON.parse(body!)
-      body = JSON.stringify({ bundle: JSON.parse(readFileSync(bundlePath, 'utf8')), meshFoundryDataDir, expected })
-    }
-    const response = await fetch(origin + path, publish || importing || removing ? {
+    const path = publish ? '/api/publish' : removing ? '/api/revision/' + encodeURIComponent(file) + '/remove' : command === 'read' ? '/api/revision/' + encodeURIComponent(file) : '/api/library'
+    if (!['publish', 'read', 'list', 'remove'].includes(command)) throw Error('Use list, read DIGEST, remove DIGEST, spec DRAFT, publish FILE, or verify PACKAGE TRUSTED_DIGEST.')
+    const origin = await locate(root)
+    const body = publish ? readFileSync(file, 'utf8') : removing ? '{}' : undefined
+    const response = await fetch(origin + path, publish || removing ? {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + readFileSync(join(root, 'author.token'), 'utf8') },
       body,
     } : undefined)
     result = await response.json()
     if (!response.ok) throw Error(result.error)
-    }
   }
   console.log(JSON.stringify(result, null, 2))
 } catch (error) {
