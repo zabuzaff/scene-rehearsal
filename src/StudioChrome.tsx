@@ -130,7 +130,7 @@ export function StudioChrome({ children }: { children: ReactNode }) {
       <nav className="rail" id="rail" aria-label="Primary" inert={hidden}>
         <Tooltip label="Rehearsal library"><button aria-label="Rehearsal library" aria-current={library ? 'page' : undefined}
           onClick={() => { setMobileOpen(false); navigate('/', { viewTransition: true }) }}><LayoutGrid/></button></Tooltip>
-        <Tooltip label="Open scene"><button aria-label="Open scene" aria-current={!library && location.pathname === lastScene ? 'page' : undefined}
+        <Tooltip label="Open scene"><button aria-label="Open scene" aria-current={location.pathname.startsWith('/revision/') ? 'page' : undefined}
           disabled={!lastScene} onClick={() => { setMobileOpen(false); navigate(lastScene, { viewTransition: true }) }}><Box/></button></Tooltip>
         <Dialog>
           <Tooltip label="How to review a rehearsal"><DialogTrigger className="end" aria-label="How to review a rehearsal"><CircleHelp/></DialogTrigger></Tooltip>

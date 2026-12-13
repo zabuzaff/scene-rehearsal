@@ -19,7 +19,12 @@ test('rail hides, is inert, persists, and can return to the last scene', async (
   await expect(rail).not.toHaveAttribute('inert')
   await page.getByRole('link', { name: /Lighthouse landing/ }).click()
   await expect(rail.getByRole('button', { name: 'Open scene' })).toBeEnabled()
+  // The rail marks the page you are on, with a visible fill, not only to screen readers.
+  await expect(rail.getByRole('button', { name: 'Open scene' })).toHaveAttribute('aria-current', 'page')
   await rail.getByRole('button', { name: 'Rehearsal library' }).click()
+  const library = rail.getByRole('button', { name: 'Rehearsal library' })
+  await expect(library).toHaveAttribute('aria-current', 'page')
+  await expect(library).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
   await rail.getByRole('button', { name: 'Open scene' }).click()
   await expect(page).toHaveURL(/\/arrival$/)
 })

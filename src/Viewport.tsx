@@ -13,12 +13,55 @@ function box(parent: T.Object3D, size: Vec, pos: Vec, color: number) {
   return mesh
 }
 
-function primitive(object: Manifest['objects'][number], group: T.Group) {
+// Stand-in tints for draft boxes, assigned in manifest order so a scene always looks the same.
+const standInTints = [0xf1ece2, 0xc9b8ff, 0x8fe6c4, 0xffd59a, 0xabbcff, 0xffb7c9]
+
+// A soft dark disc that grounds a stand-in on the floor.
+function contactTexture() {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 64
+  const context = canvas.getContext('2d')!
+  const gradient = context.createRadialGradient(32, 32, 0, 32, 32, 32)
+  gradient.addColorStop(0, 'rgba(0,0,0,.55)')
+  gradient.addColorStop(1, 'rgba(0,0,0,0)')
+  context.fillStyle = gradient
+  context.fillRect(0, 0, 64, 64)
+  return new T.CanvasTexture(canvas)
+}
+
+function glowTexture() {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 128
+  const context = canvas.getContext('2d')!
+  const gradient = context.createRadialGradient(64, 64, 0, 64, 64, 64)
+  gradient.addColorStop(0, 'rgba(255,226,176,.16)')
+  gradient.addColorStop(1, 'rgba(255,226,176,0)')
+  context.fillStyle = gradient
+  context.fillRect(0, 0, 128, 128)
+  const texture = new T.CanvasTexture(canvas)
+  texture.colorSpace = T.SRGBColorSpace
+  return texture
+}
+
+function primitive(object: Manifest['objects'][number], group: T.Group, tint = 0x778d9c) {
   if ('size' in object) {
     group.scale.fromArray(object.scale)
     group.rotation.set(...object.rotation, 'XYZ')
-    if (object.kind === 'box') box(group, object.size, [0, 0, 0], 0x778d9c)
-    else {
+    if (object.kind === 'box') {
+      const mesh = box(group, object.size, [0, 0, 0], tint)
+      const [width, height, depth] = object.size.map((length, axis) => length * object.scale[axis])
+      // Floors and zones are drawn as glass so they never hide the stand-ins on them.
+      const broad = Math.max(width, depth) > 6 && height < Math.max(width, depth) / 4
+      mesh.material.roughness = .62
+      if (broad) {
+        mesh.material.transparent = true
+        mesh.material.opacity = .14
+        mesh.material.depthWrite = false
+      }
+      mesh.add(new T.LineSegments(new T.EdgesGeometry(mesh.geometry),
+        new T.LineBasicMaterial({ color: broad ? 0xffffff : 0x0b0c14, transparent: true, opacity: broad ? .3 : .28 })))
+      group.userData.broad = broad
+    } else {
       const marker = new T.Mesh(new T.OctahedronGeometry(.5), new T.MeshStandardMaterial({ color: 0xe3ba78 }))
       marker.scale.fromArray(object.size)
       group.add(marker)
@@ -66,10 +109,21 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
     setError('')
     const scene = new T.Scene()
     renderer.setClearColor(0x000000, 0)
-    scene.add(new T.HemisphereLight(0xffffff, 0x746d60, 2.5))
-    const light = new T.DirectionalLight(0xffeed7, 2)
-    light.position.set(3, 9, 5)
-    scene.add(light)
+    if (manifest.version === 3) {
+      // Stage lighting: a warm key from above, a cool lavender fill, a dim house.
+      scene.add(new T.HemisphereLight(0xdfe3ff, 0x2a2233, 1.5))
+      const key = new T.DirectionalLight(0xffe2b0, 2.6)
+      key.position.set(4, 10, 6)
+      scene.add(key)
+      const fill = new T.DirectionalLight(0xb9b0ff, .9)
+      fill.position.set(-6, 4, -4)
+      scene.add(fill)
+    } else {
+      scene.add(new T.HemisphereLight(0xffffff, 0x746d60, 2.5))
+      const light = new T.DirectionalLight(0xffeed7, 2)
+      light.position.set(3, 9, 5)
+      scene.add(light)
+    }
     const camera = new T.PerspectiveCamera(40, 1, manifest.version === 3 ? .01 : .1, 80)
     camera.position.set(...view.camera)
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
@@ -109,11 +163,12 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
     let active = true
     let pending = manifest.objects.filter(object => 'asset' in object && object.asset).length
     let rendered = false
+    let tintIndex = 0
     for (const object of manifest.objects) {
       const group = new T.Group()
       group.position.set(...object.position)
       group.userData.id = object.id
-      primitive(object, group)
+      primitive(object, group, manifest.version === 3 && object.kind === 'box' ? standInTints[tintIndex++ % standInTints.length] : undefined)
       scene.add(group)
       groups.set(object.id, group)
       const asset = 'asset' in object ? object.asset : undefined
@@ -153,13 +208,17 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
       }
     }
     const addRoute = (points: Vec[], height: number) => {
-      const path = new T.Line(new T.BufferGeometry().setFromPoints(points.map(([x, y, z]) => new T.Vector3(x, y + height, z))),
-        new T.LineBasicMaterial({ color: manifest.version === 3 ? 0x9bbcff : 0x4a7789 }))
+      const geometry = new T.BufferGeometry().setFromPoints(points.map(([x, y, z]) => new T.Vector3(x, y + height, z)))
+      // Draft routes are dashed amber cues, like the approved mockup.
+      const path = new T.Line(geometry, manifest.version === 3
+        ? new T.LineDashedMaterial({ color: 0xffd59a, dashSize: .28, gapSize: .32, transparent: true, opacity: .85 })
+        : new T.LineBasicMaterial({ color: 0x4a7789 }))
+      path.computeLineDistances()
       scene.add(path)
       return path
     }
     const routes = manifest.version === 3 ? manifest.scenarios.flatMap(s => s.events.flatMap(event =>
-      event.route ? [{ scenario: s.id, tick: event.tick, line: addRoute(event.route, 0) }] : [])) : []
+      event.route ? [{ scenario: s.id, tick: event.tick, line: addRoute(event.route, .04) }] : [])) : []
     if (manifest.version !== 3) addRoute(manifest.version === 1 ? manifest.route : manifest.outbound.map(p => p.position), .025)
     const draftBounds = manifest.version === 3
       ? new T.Box3().setFromObject(scene).getBoundingSphere(new T.Sphere())
@@ -180,14 +239,47 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
       grid.renderOrder = -1
       scene.add(grid)
     }
+    const shadows: { group: T.Group; mesh: T.Mesh }[] = []
+    if (manifest.version === 3 && draftBounds) {
+      const glow = new T.Mesh(new T.PlaneGeometry(span * .8, span * .8),
+        new T.MeshBasicMaterial({ map: glowTexture(), transparent: true, depthWrite: false }))
+      glow.rotation.x = -Math.PI / 2
+      glow.position.set(floor.position.x, -.029, floor.position.z)
+      glow.renderOrder = -1
+      scene.add(glow)
+      const texture = contactTexture()
+      for (const object of manifest.objects) {
+        const group = groups.get(object.id)!
+        if (group.userData.broad) continue
+        const extent = new T.Box3().setFromObject(group).getSize(new T.Vector3())
+        const mesh = new T.Mesh(new T.PlaneGeometry(Math.max(.8, extent.x * 1.9), Math.max(.8, extent.z * 1.9)),
+          new T.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false }))
+        mesh.rotation.x = -Math.PI / 2
+        mesh.renderOrder = -1
+        scene.add(mesh)
+        shadows.push({ group, mesh })
+      }
+    }
+    // Draft stand-ins get glass name pills when there are few enough to stay readable.
+    // Only standing stand-ins (people, pillars, props on end) get a pill; flat pads stay quiet.
+    const standing = (id: string) => {
+      const extent = new T.Box3().setFromObject(groups.get(id)!).getSize(new T.Vector3())
+      return extent.y >= .8 && extent.y >= Math.max(extent.x, extent.z) * .8
+    }
+    const standIns = manifest.version === 3 ? manifest.objects.filter(object => object.kind === 'box' && !groups.get(object.id)!.userData.broad && standing(object.id)) : []
+    const labelled = new Set(standIns.length <= 10 ? standIns.map(object => object.id) : [])
     const labels = manifest.objects.flatMap(object => {
-      if (object.kind !== 'researcher') return []
+      if (object.kind !== 'researcher' && !labelled.has(object.id)) return []
       const label = document.createElement('span')
       label.className = 'actor-label glass'
-      label.textContent = object.label
+      // The Objects tab keeps the full name; the pill shows its short form.
+      const short = object.label.split(' (')[0]
+      label.textContent = short.length > 26 ? short.slice(0, 25).trimEnd() + '…' : short
       label.setAttribute('aria-hidden', 'true')
       element.append(label)
-      return [{ group: groups.get(object.id)!, label }]
+      const group = groups.get(object.id)!
+      const lift = object.kind === 'researcher' ? 1.94 : new T.Box3().setFromObject(group).max.y - group.position.y + .35
+      return [{ group, label, lift }]
     })
     const labelPoint = new T.Vector3()
     const marker = new T.Mesh(new T.SphereGeometry(.11, 12, 8), new T.MeshBasicMaterial({ color: 0xabbcff }))
@@ -283,9 +375,10 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
         }
       }
       renderer.render(scene, camera)
-      for (const { group, label } of labels) {
+      for (const { group, mesh } of shadows) mesh.position.set(group.position.x, -.027, group.position.z)
+      for (const { group, label, lift } of labels) {
         labelPoint.copy(group.position)
-        labelPoint.y += 1.94
+        labelPoint.y += lift
         labelPoint.project(camera)
         label.hidden = Math.abs(labelPoint.x) > 1 || Math.abs(labelPoint.y) > 1 || Math.abs(labelPoint.z) > 1
         label.style.transform = `translate(${(labelPoint.x + 1) * element.clientWidth / 2}px, ${(1 - labelPoint.y) * element.clientHeight / 2}px) translate(-50%, -50%)`
@@ -312,11 +405,35 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
   }, [manifest])
   useEffect(() => {
     const controls = controlsRef.current
-    if (controls) {
-      controls.object.position.fromArray(view.camera)
-      controls.target.fromArray(view.target)
+    if (!controls) return
+    const camera = controls.object
+    const toTarget = new T.Vector3(...view.target)
+    const toCamera = new T.Vector3(...view.camera)
+    const fromTarget = controls.target.clone()
+    if (camera.position.distanceTo(toCamera) < 1e-4 && fromTarget.distanceTo(toTarget) < 1e-4) return
+    // Glide to the new view, orbiting around the target rather than cutting through it.
+    const from = new T.Spherical().setFromVector3(camera.position.clone().sub(fromTarget))
+    const to = new T.Spherical().setFromVector3(toCamera.clone().sub(toTarget))
+    let theta = to.theta - from.theta
+    theta = Math.atan2(Math.sin(theta), Math.cos(theta))
+    const startedAt = performance.now()
+    let frame = 0
+    const offset = new T.Spherical()
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - startedAt) / 650)
+      const eased = 1 - (1 - progress) ** 3
+      offset.set(from.radius + (to.radius - from.radius) * eased, from.phi + (to.phi - from.phi) * eased, from.theta + theta * eased)
+      controls.target.lerpVectors(fromTarget, toTarget, eased)
+      camera.position.setFromSpherical(offset).add(controls.target)
+      if (progress === 1) { camera.position.copy(toCamera); controls.target.copy(toTarget) }
       controls.update()
+      if (progress < 1) frame = requestAnimationFrame(step)
     }
+    frame = requestAnimationFrame(step)
+    // The owner's own drag always wins over a glide in progress.
+    const stop = () => cancelAnimationFrame(frame)
+    controls.addEventListener('start', stop)
+    return () => { stop(); controls.removeEventListener('start', stop) }
   }, [view])
   return <div className="viewport"><div className="viewport-host" ref={host}/>{error && <p className="viewport-error" role="status">{error}</p>}</div>
 }
