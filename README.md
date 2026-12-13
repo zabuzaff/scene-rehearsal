@@ -1,6 +1,6 @@
 # Scene Rehearsal
 
-A local studio for reviewing scene placement, cues and intended behavior before game implementation. Agents publish immutable revisions. The owner inspects scenarios, pins feedback, approves a revision and exports a package.
+A local studio for reviewing scene placement, cues and intended behavior before game implementation. Agents publish Loom-linked drafts and historical revisions. The owner inspects scenarios, pins feedback, reviews checklists and approves handoffs.
 
 ## Start locally
 
@@ -22,7 +22,7 @@ request headers and obtain a cookie.
 
 ## Review and publish
 
-Open a published rehearsal and use the timeline to play or inspect a scenario. Pick a point in the viewport or select an object from the inspector. Open **Feedback** to save the pin or time range. Use **Compare revision** to replay a second revision at the same time. Clicking a saved note restores its original context.
+Open a rehearsal from the library and use the timeline to play or inspect a scenario. Press **P** and click the scene to pin feedback, or start a pin from **Objects** or **Feedback**. Select a saved note’s time to restore its original context. Use **Compare** in the studio status row to replay a second revision at the same time. When a scene has a checklist, use **Review** on the inspector’s checklist summary to select suggestions, record any required waiver reasons and finalize.
 
 ```sh
 npm run cli -- list
@@ -35,11 +35,11 @@ For a new scene, start from the exact owner-approved Loom plan and publish a v3 
 
 Foundry receives the [approved checklist](docs/PLAN_DRAFTS.md#approved-checklist-export)
 through `npm run cli -- spec DRAFT_ID`. The export contains the owner's selected
-space, assets, placements and behaviors. `npm start -- --status` reports the running service's port, pid, data directory and code revision, and a second start for the same data directory exits with code 1 and says on stderr where the first one runs.
+space, assets, placements and behaviors. `npm start -- --status` reports the running service's port, pid, data directory and code revision, and the **Live** popover shows the current service details in the app. A second start for the same data directory exits with code 1 and reports where the first one runs.
 
 ## Checks
 
-Run `npm run typecheck`, `npm test`, and `npm run build`. Use an isolated local library when exercising writes in automated tests.
+Run `npm run typecheck`, `npm test`, `npm run build`, and `npm run test:browser`. The browser tests build the app, publish fictional fixtures through the CLI, and use Chrome against an isolated library on port 4341.
 
 [Development plan](docs/DEVELOPMENT_PLAN.md)
 

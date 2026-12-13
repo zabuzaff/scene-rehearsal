@@ -50,7 +50,7 @@ function primitive(object: Manifest['objects'][number], group: T.Group) {
 
 export default function Viewport({ manifest, scenario, tick, view, onView, onPick, pin, onReady }: {
   manifest: Manifest; scenario: string; tick: number; view: View
-  onView?: (v: View) => void; onPick?: (p: Pick) => void; pin?: Pick; onReady?: (ready: boolean) => void
+  onView?: (v: View) => void; onPick?: (p: Pick, view: View) => void; pin?: Pick; onReady?: (ready: boolean) => void
 }) {
   const host = useRef<HTMLDivElement>(null)
   const current = useRef({ scenario, tick, onView, onPick, pin, onReady })
@@ -61,11 +61,11 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
     const element = host.current!
     current.current.onReady?.(false)
     let renderer
-    try { renderer = new T.WebGLRenderer({ antialias: true }) }
+    try { renderer = new T.WebGLRenderer({ antialias: true, alpha: true }) }
     catch { setError('3D rendering is unavailable. Use the object list and event timeline to inspect this rehearsal.'); return }
     setError('')
     const scene = new T.Scene()
-    scene.background = new T.Color(0x101215)
+    renderer.setClearColor(0x000000, 0)
     scene.add(new T.HemisphereLight(0xffffff, 0x746d60, 2.5))
     const light = new T.DirectionalLight(0xffeed7, 2)
     light.position.set(3, 9, 5)
@@ -86,11 +86,14 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
     controlsRef.current = controls
     const report = () => current.current.onView?.({ camera: camera.position.toArray(), target: controls.target.toArray() })
     controls.addEventListener('end', report)
-    if (manifest.version !== 3) for (const part of manifest.room ?? defaultRoom) box(scene, part.size, part.position, part.color)
-    const grid = new T.GridHelper(8, 16, 0x78817e, 0x8e9990)
-    grid.position.y = -.03
-    if (manifest.version !== 2) scene.add(grid)
-    else { grid.geometry.dispose(); grid.material.dispose() }
+    if (manifest.version !== 3) for (const part of manifest.room ?? defaultRoom) {
+      const mesh = box(scene, part.size, part.position, part.color)
+      if (part.position[1] + part.size[1] / 2 <= 0) {
+        mesh.material.color.setHex(0x10121b)
+        mesh.material.transparent = true
+        mesh.material.opacity = .42
+      }
+    }
     const groups = new Map<string, T.Group>()
     const mixers = new Map<string, { mixer: T.AnimationMixer; actions: Map<string, T.AnimationAction> }>()
     const dispose = (root: T.Object3D) => root.traverse(node => {
@@ -161,6 +164,32 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
     const draftBounds = manifest.version === 3
       ? new T.Box3().setFromObject(scene).getBoundingSphere(new T.Sphere())
       : undefined
+    const span = draftBounds ? Math.min(160, Math.max(20, Math.ceil(draftBounds.radius * 3 / 10) * 10)) : 20
+    const floor = new T.Mesh(new T.PlaneGeometry(span, span),
+      new T.MeshBasicMaterial({ color: 0x131620, transparent: true, opacity: .44, depthWrite: false }))
+    floor.rotation.x = -Math.PI / 2
+    floor.position.set(draftBounds?.center.x ?? 0, -.031, draftBounds?.center.z ?? 0)
+    floor.renderOrder = -2
+    scene.add(floor)
+    for (const [divisions, opacity] of [[span, .1], [span / 5, .19]]) {
+      const grid = new T.GridHelper(span, divisions, 0xffffff, 0xffffff)
+      grid.position.set(floor.position.x, -.03, floor.position.z)
+      grid.material.transparent = true
+      grid.material.opacity = opacity
+      grid.material.depthWrite = false
+      grid.renderOrder = -1
+      scene.add(grid)
+    }
+    const labels = manifest.objects.flatMap(object => {
+      if (object.kind !== 'researcher') return []
+      const label = document.createElement('span')
+      label.className = 'actor-label glass'
+      label.textContent = object.label
+      label.setAttribute('aria-hidden', 'true')
+      element.append(label)
+      return [{ group: groups.get(object.id)!, label }]
+    })
+    const labelPoint = new T.Vector3()
     const marker = new T.Mesh(new T.SphereGeometry(.11, 12, 8), new T.MeshBasicMaterial({ color: 0xabbcff }))
     scene.add(marker)
     const resize = new ResizeObserver(() => {
@@ -180,14 +209,15 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
       const rect = renderer.domElement.getBoundingClientRect()
       const ray = new T.Raycaster()
       ray.setFromCamera(new T.Vector2(2 * (event.clientX - rect.left) / rect.width - 1, 1 - 2 * (event.clientY - rect.top) / rect.height), camera)
+      const pickedView = { camera: camera.position.toArray(), target: controls.target.toArray() }
       const hit = ray.intersectObjects([...groups.values()], true)[0]
       if (hit) {
         let node: T.Object3D | null = hit.object
         while (node && groups.get(node.userData.id) !== node) node = node.parent
-        if (node) current.current.onPick?.({ object: node.userData.id, point: node.worldToLocal(hit.point).toArray() })
+        if (node) current.current.onPick?.({ object: node.userData.id, point: node.worldToLocal(hit.point).toArray() }, pickedView)
       } else {
         const point = ray.ray.intersectPlane(new T.Plane(new T.Vector3(0, 1, 0)), new T.Vector3())
-        if (point) current.current.onPick?.({ point: point.toArray() })
+        if (point) current.current.onPick?.({ point: point.toArray() }, pickedView)
       }
     }
     renderer.domElement.addEventListener('pointerdown', down)
@@ -253,6 +283,13 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
         }
       }
       renderer.render(scene, camera)
+      for (const { group, label } of labels) {
+        labelPoint.copy(group.position)
+        labelPoint.y += 1.94
+        labelPoint.project(camera)
+        label.hidden = Math.abs(labelPoint.x) > 1 || Math.abs(labelPoint.y) > 1 || Math.abs(labelPoint.z) > 1
+        label.style.transform = `translate(${(labelPoint.x + 1) * element.clientWidth / 2}px, ${(1 - labelPoint.y) * element.clientHeight / 2}px) translate(-50%, -50%)`
+      }
       if (!rendered && contextAvailable && pending === 0) {
         rendered = true
         current.current.onReady?.(true)
@@ -270,6 +307,7 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
       dispose(scene)
       renderer.dispose()
       renderer.domElement.remove()
+      for (const { label } of labels) label.remove()
     }
   }, [manifest])
   useEffect(() => {
@@ -280,5 +318,5 @@ export default function Viewport({ manifest, scenario, tick, view, onView, onPic
       controls.update()
     }
   }, [view])
-  return <div className="viewport"><div className="canvas" ref={host}/>{error && <p className="viewport-error" role="status">{error}</p>}</div>
+  return <div className="viewport"><div className="viewport-host" ref={host}/>{error && <p className="viewport-error" role="status">{error}</p>}</div>
 }

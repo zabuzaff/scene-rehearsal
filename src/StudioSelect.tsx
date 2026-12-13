@@ -51,7 +51,7 @@ export function StudioSelect({
       <Select.Portal>
         <Select.Content
           className={
-            "select-menu " + (variant === "project" ? "project-menu" : "")
+            "select-menu floating-glass " + (variant === "project" ? "project-menu" : "")
           }
           position="popper"
           sideOffset={8}

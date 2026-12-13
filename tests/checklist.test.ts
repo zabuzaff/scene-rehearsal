@@ -79,6 +79,22 @@ test('owner decisions are isolated, versioned and reset on edits', { timeout: 15
     const { revision } = await created.json()
     const path = 'revision/' + revision
     const read = () => fetch(origin + '/api/' + path).then(response => response.json())
+    const libraryEntry = async () => {
+      const library = await fetch(origin + '/api/library').then(response => response.json())
+      return library.revisions.find((entry: { digest: string }) => entry.digest === revision)
+    }
+    const proxy = sample.scene.objects[0]
+    assert.deepEqual(await libraryEntry(), {
+      digest: revision, parent: null, title: sample.scene.title, loomProjectId: sample.scene.plan.loomProjectId,
+      current: true, status: 'Checklist draft', openNotes: 0,
+      objects: [{ id: proxy.id, kind: proxy.kind, x: proxy.position[0], z: proxy.position[2],
+        width: proxy.size[0] * proxy.scale[0], depth: proxy.size[2] * proxy.scale[2] }],
+    })
+    assert.ok((await post(path + '/note', {
+      scenario: 'main', tick: 0, text: 'Check the bench', camera: [0, 3, 0], target: [0, 0, 0],
+    })).ok)
+    assert.equal((await libraryEntry()).openNotes, 1)
+
     const select = (itemId: string, version: number, selected = true) =>
       post(path + '/checklist/select', { itemId, selected, version, sceneRevision: 1 })
     const finalize = (version: number) =>
@@ -100,6 +116,7 @@ test('owner decisions are isolated, versioned and reset on edits', { timeout: 15
     assert.deepEqual(finalized.selected, ['bench-by-door', 'bench-spec', 'workshop'])
     assert.equal(finalized.checklistRevision, 1)
     assert.ok(finalized.approvedAt)
+    assert.equal((await libraryEntry()).status, 'Checklist finalized')
     assert.ok((await post('publish', { ...sample, request: 'identical' }, { authorization })).ok)
     assert.deepEqual((await read()).checklistReview, finalized)
     assert.ok((await select('bench-by-door', 4, false)).ok)

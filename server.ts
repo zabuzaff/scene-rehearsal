@@ -1,3 +1,5 @@
+import { objectSize, revisionStatus } from './src/library-data.ts'
+import type { Manifest } from './src/model.ts'
 import Fastify, { type FastifyRequest } from 'fastify'
 import serveStatic from '@fastify/static'
 import { DatabaseSync } from 'node:sqlite'
@@ -221,13 +223,35 @@ app.get('/api/revision/:digest/handoff-prompt', async (req, reply) => {
   }
   return { prompt: foundryPrompt(origin, spec) }
 })
-app.get('/api/library', async () => ({
-  head: head(),
-  planHeads: db.prepare('SELECT plan, digest FROM plan_heads ORDER BY plan').all()
-    .map(row => ({ plan: JSON.parse(String(row.plan)), digest: row.digest })),
-  drafts: db.prepare('SELECT key, digest, rev, updated FROM drafts ORDER BY key').all(),
-  revisions: db.prepare('SELECT digest, parent, json_extract(scene,\'$.title\') AS title FROM revisions ORDER BY rowid DESC').all(),
-}))
+app.get('/api/library', async () => {
+  const currentHead = head()
+  const planHeads = db.prepare('SELECT plan, digest FROM plan_heads ORDER BY plan').all()
+    .map(row => ({ plan: JSON.parse(String(row.plan)), digest: row.digest }))
+  const drafts = db.prepare('SELECT key, digest, rev, updated FROM drafts ORDER BY key').all()
+  const current = new Set([currentHead, ...planHeads.map(row => row.digest), ...drafts.map(row => row.digest)])
+  const approvals = db.prepare('SELECT kind FROM approvals WHERE revision=?')
+  const checklist = db.prepare('SELECT approved_at FROM checklist_reviews WHERE draft=?')
+  const openNotes = db.prepare(`SELECT n.id, n.revision FROM notes n
+    WHERE COALESCE((SELECT resolved FROM note_decisions WHERE note=n.id ORDER BY id DESC LIMIT 1),0)=0`).all()
+  const revisions = db.prepare('SELECT digest, parent, scene, links FROM revisions ORDER BY rowid DESC').all()
+    .map(row => {
+      // Publications already validate the manifest and links before storage.
+      const scene = JSON.parse(String(row.scene)) as Manifest
+      const links = new Set<number>(JSON.parse(String(row.links)))
+      const loomProjectId = scene.version === 3 && 'loomProjectId' in scene.plan ? scene.plan.loomProjectId : undefined
+      const final = scene.version === 3 && Boolean(scene.checklist && checklist.get(row.digest)?.approved_at)
+      return {
+        digest: row.digest, parent: row.parent, title: scene.title, loomProjectId, current: current.has(row.digest),
+        status: revisionStatus(scene, approvals.all(row.digest) as { kind: string }[], final),
+        openNotes: openNotes.filter(note => note.revision === row.digest || links.has(Number(note.id))).length,
+        objects: scene.objects.map(object => {
+          const [width, , depth] = objectSize(object)
+          return { id: object.id, kind: object.kind, x: object.position[0], z: object.position[2], width, depth }
+        }),
+      }
+    })
+  return { head: currentHead, planHeads, drafts, revisions }
+})
 app.get('/api/revision/:digest', async req => {
   const rev = getRevision(req.params)
   const notes = db.prepare(`SELECT n.id,n.revision,n.data,
